@@ -6,12 +6,14 @@ import uvicorn
 from lib.max_bot import MAXBot
 from tool_registry import get_registry
 from app import get_agent, get_request_queue, DOWNLOADS_DIR
+from lib.reasoning_log import save_reasoning, save_response
+from lib.emotions import strip_markers
 from time import time
 
 
 fast_api_app = FastAPI()
 trusted_user_ids = [115302544, 5156907]
-trusted_chat_ids = [326963375, 367837204]
+trusted_chat_ids = [398802384, 367837204]
 DEFERRED_REPLY_TIME = 6    # seconds
 
 @fast_api_app.post("/max-webhook")
@@ -69,7 +71,8 @@ async def max_deferred_reply():
             # ----- Single chat reply -----
         if len(max_chat_updates_queue.items()) == 1:
             async def reasoning_callback(thought: str) -> None:
-                await bot.send_reasoning(thought)
+                save_reasoning(thought)
+                # await bot.send_reasoning(thought)  # disabled: reasoning is saved to data/log/ instead
 
             chat_id = list(max_chat_updates_queue.keys())[0]
             msg_list = list(max_chat_updates_queue.values())[0]
@@ -84,7 +87,9 @@ async def max_deferred_reply():
             )
 
             if response:
-                await bot.send_reply(chat_id, response)
+                clean = strip_markers(response)
+                await bot.send_reply(chat_id, clean)
+                save_response(clean)
 
         # ----- Multiple chat reply -----
         elif len(max_chat_updates_queue.items()) > 1:
@@ -101,7 +106,8 @@ async def max_deferred_reply():
             max_chat_updates_queue.clear()
 
             async def reasoning_callback(thought: str) -> None:
-                await bot.send_reasoning(thought)
+                save_reasoning(thought)
+                # await bot.send_reasoning(thought)  # disabled: reasoning is saved to data/log/ instead
 
             # ---- Запуск агента и отправка ответа ----
             agent = get_agent()
@@ -111,7 +117,8 @@ async def max_deferred_reply():
             )
 
             if response:
-                await bot.send_reasoning(response)
+                save_response(strip_markers(response))
+                # await bot.send_reasoning(response)  # disabled: response report is saved to data/log/
 
 
 # ---- Actual processing logic for user messages ----

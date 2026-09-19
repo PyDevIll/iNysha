@@ -1,4 +1,5 @@
 from lib.scheduler import get_scheduler
+from lib.reasoning_log import save_reasoning
 
 # ---- Processing logic for scheduled tasks ----
 async def process_scheduled_task(task: dict) -> None:
@@ -18,7 +19,8 @@ async def process_scheduled_task(task: dict) -> None:
     )
 
     async def reasoning_callback(thought: str) -> None:
-        await bot.send_reasoning(thought)
+        save_reasoning(thought)
+        # await bot.send_reasoning(thought)  # disabled: reasoning is saved to data/log/ instead
 
     response = await agent.run_with_crash_recovery(
         initial_user_request=prefixed_prompt,

@@ -1,9 +1,4 @@
-import requests
-
 import httpx
-import io
-import pydub
-from pydub.playback import play
 import os
 import asyncio
 from time import time
@@ -71,15 +66,24 @@ async def _tts_synthesizer(
 
 
 def play_pydub(chunk, rate):
+    """Play raw 16-bit mono PCM through the shared PyAudio instance.
+
+    Avoids pydub.playback, which needs simpleaudio or ffplay (neither is
+    available here). PyAudio is already a dependency for microphone input.
+    """
     if chunk:
         print("Playing...")
-        segment = pydub.AudioSegment.from_raw(
-            io.BytesIO(chunk),
-            sample_width=2,  # 16-bit = 2 bytes
-            frame_rate=rate,
-            channels=1
+        stream = audio.open(
+            format=FORMAT,
+            channels=CHANNELS,
+            rate=rate,
+            output=True,
         )
-        play(segment)
+        try:
+            stream.write(chunk)
+        finally:
+            stream.stop_stream()
+            stream.close()
         print("Playing done")
 
 

@@ -97,13 +97,17 @@ async def start_app():
     logger.remove()
     logger.add(sys.stderr, level="DEBUG")  # os.environ.get("LOG_LEVEL", "INFO"))
     logger.add(
-        Path(__file__).resolve().parent / "data" / "agent.log",
+        Path(__file__).resolve().parent / "data" / "log" / "agent.log",
         rotation="1 MB",
         retention="7 days",
         level="DEBUG",
     )
 
     logger.info("iНюша starting...")
+
+    # Open the display window (shows the agent's current emotion)
+    from lib.display import init_display
+    init_display()
 
     # Global queue for incoming requests (user messages + scheduled tasks)
     global request_queue

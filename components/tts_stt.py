@@ -6,6 +6,9 @@ from app import get_request_queue, get_agent
 from lib.tts_rest_services import (
     tts_speak, stt_transcriber, stt_start, stt_stop,
 )
+from lib.reasoning_log import save_response
+from lib.emotions import parse_emotions, strip_markers
+from lib.display import show_emotion
 
 # |---------- TTS - STT Dialogue code -----------|
 # |                                              |
@@ -68,6 +71,53 @@ def _sanitize_for_tts(text: str) -> str:
     return cleaned
 
 
+MAX_TTS_CHARS = 3000
+
+# Background playback queue: responses are spoken in order, without blocking
+# the caller (worker / MAX loop) while the audio plays.
+_tts_queue: asyncio.Queue = asyncio.Queue()
+_tts_player_task = None
+
+
+async def _tts_player_loop() -> None:
+    while True:
+        emotion, text = await _tts_queue.get()
+        try:
+            show_emotion(emotion)
+            await tts_speak(text)
+        except Exception as e:
+            print(f"TTS playback error: {e}")
+        finally:
+            _tts_queue.task_done()
+
+
+def _ensure_tts_player() -> None:
+    global _tts_player_task
+    if _tts_player_task is None or _tts_player_task.done():
+        _tts_player_task = asyncio.create_task(_tts_player_loop())
+
+
+async def speak_response(text: str) -> None:
+    """Queue an agent response to be voiced fragment by fragment (non-blocking).
+
+    The response is split by emotion markers; each fragment is spoken in order
+    and its emotion is shown in the display window. The voice stays unchanged.
+    """
+    if not text:
+        return
+    fragments = parse_emotions(text)
+    if not fragments:
+        return
+    _ensure_tts_player()
+    for emotion, fragment in fragments:
+        sanitized = _sanitize_for_tts(fragment)
+        if not sanitized:
+            continue
+        if len(sanitized) > MAX_TTS_CHARS:
+            sanitized = sanitized[:MAX_TTS_CHARS] + "..."
+        await _tts_queue.put((emotion, sanitized))
+
+
 async def process_voice_input(text):
     # async def reasoning_callback(thought):
     #     print(" > ...", thought)
@@ -78,9 +128,8 @@ async def process_voice_input(text):
         # reasoning_callback=reasoning_callback,
     )
 
-    if response_text:
-        sanitized_text = _sanitize_for_tts(response_text)
-        await tts_speak(sanitized_text)
+    await speak_response(response_text)
+    save_response(strip_markers(response_text))
 
 # |                                                |
 # |---------- / TTS - STT Dialogue code -----------|

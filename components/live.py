@@ -1,7 +1,9 @@
 import asyncio
 from builtin_tools.vision_tools import analyze_dynamic_scene
 from lib.tts_rest_services import stt_transcriber, stt_start, stt_stop
-from components.tts_stt import _sanitize_for_tts, tts_speak
+from components.tts_stt import speak_response
+from lib.reasoning_log import save_response
+from lib.emotions import strip_markers
 from app import get_request_queue, get_agent
 
 from time import time
@@ -154,5 +156,5 @@ async def process_live_scene(scene_text):
     )
 
     if response_text:
-        sanitized_text = _sanitize_for_tts(response_text)
-        await tts_speak(sanitized_text)
+        await speak_response(response_text)
+        save_response(strip_markers(response_text))

@@ -14,6 +14,7 @@ from loguru import logger
 
 from context_manager import ContextPool
 from tool_registry import get_registry
+from lib.sounds import play_delivered_sound
 
 LLM_MAX_OUTPUT_TOKENS = 30000
 LLM_MODEL = "gpt://b1gnlerh4pfcjm4hjko3/deepseek-v4-flash/latest"
@@ -345,6 +346,9 @@ class Agent:
                 "starting background compression"
             )
             self.messages.start_background_compression(self._helper_agent)
+
+        # Audible "message delivered" cue as the request goes to the cloud LLM
+        play_delivered_sound()
 
         while iteration < max_iterations:
             iteration += 1
