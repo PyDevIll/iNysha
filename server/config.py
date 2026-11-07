@@ -176,6 +176,12 @@ MAX_DEFER_SECONDS = float(os.getenv("MAX_DEFER_SECONDS", "6.0"))
 MAX_BATCH_MESSAGES = int(os.getenv("MAX_BATCH_MESSAGES", "10"))
 MAX_BATCH_CHARS = int(os.getenv("MAX_BATCH_CHARS", "4000"))
 
+# Кэш поста, под которым оставлен комментарий: [Post under discussion]
+# фетчится один раз и переиспользуется, чтобы не дёргать GET /messages/{id}
+# на каждый следующий комментарий под тем же постом.
+MAX_POST_CACHE_SECONDS = float(os.getenv("MAX_POST_CACHE_SECONDS", "3600"))
+MAX_POST_CACHE_MAX = int(os.getenv("MAX_POST_CACHE_MAX", "64"))
+
 # Защита от лавины: сколько апдейтов разбираем одновременно (скачивание
 # вложений и распознавание голоса идут до батчинга и стоят дорого).
 MAX_CONCURRENT_UPDATES = int(os.getenv("MAX_CONCURRENT_UPDATES", "5"))

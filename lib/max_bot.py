@@ -539,9 +539,46 @@ class MAXBotApi:
         return result.get("messages", [])
 
     async def get_message(self, message_id: str) -> Optional[Dict[str, Any]]:
-        """Get a single message by ID."""
+        """Get a single message (or channel post) by ID.
+
+        ``GET /messages/{messageId}`` returns the ``Message`` object directly;
+        some wrappers return ``{"message": ...}``. Accept both, and return
+        ``None`` on API/transport failure.
+        """
         result = await self._request("GET", f"/messages/{message_id}")
-        return result.get("message") if result.get("ok") else None
+        if not isinstance(result, dict) or result.get("ok") is False:
+            return None
+        message = result.get("message")
+        if isinstance(message, dict):
+            return message
+        return result or None
+
+    async def get_comments(
+        self,
+        post_id: str,
+        count: int = 50,
+        comment_ids: Optional[List[str]] = None,
+        before: Optional[str] = None,
+        after: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Get top-level comments under a channel post."""
+        count = min(max(int(count), 1), 100)
+        query: Dict[str, Any] = {"count": count}
+        if comment_ids:
+            query["comment_ids"] = ",".join(comment_ids)
+        if before:
+            query["before"] = before
+        if after:
+            query["after"] = after
+        result = await self._request(
+            "GET",
+            f"/messages/{post_id}/comments",
+            query=query,
+        )
+        if not isinstance(result, dict) or result.get("ok") is False:
+            return []
+        messages = result.get("messages")
+        return messages if isinstance(messages, list) else []
 
     async def edit_message(
         self,
@@ -1090,12 +1127,26 @@ class MAXBot:
     def stop(self) -> None:
         self._running = False
 
-    def get_message(self) -> Optional[Dict[str, Any]]:
-        """Get next message from queue (non-blocking)."""
-        try:
-            return self._message_queue.get_nowait()
-        except asyncio.QueueEmpty:
-            return None
+    def get_queued_messages(self) -> List[Dict[str, Any]]:
+        """Drain and return messages accumulated in the local queue."""
+        messages: List[Dict[str, Any]] = []
+        while True:
+            try:
+                messages.append(self._message_queue.get_nowait())
+            except asyncio.QueueEmpty:
+                return messages
+
+    async def get_message(self, message_id: str) -> Optional[Dict[str, Any]]:
+        """Get a single message/post by its mid."""
+        return await self._api.get_message(message_id)
+
+    async def get_comments(
+        self,
+        post_id: str,
+        count: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """Get top-level comments under a channel post."""
+        return await self._api.get_comments(post_id, count=count)
 
     async def close(self):
         """Close the API client."""

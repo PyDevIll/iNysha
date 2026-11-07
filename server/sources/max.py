@@ -17,6 +17,7 @@ import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,12 @@ router = APIRouter(tags=["max"])
 _seen: OrderedDict[str, float] = OrderedDict()
 _SEEN_MAX = 1024
 _background: set[asyncio.Task] = set()
+
+# post_id -> (monotonic fetched_at, message). Один fetch на пост, TTL из config.
+_post_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+# chat_id -> post_id, для которого блок [Post under discussion] уже попал в
+# предыдущее сообщение этого чата. Повторно под тот же пост его не добавляем.
+_last_enriched_post: dict[str, str] = {}
 
 
 @dataclass
@@ -92,6 +99,8 @@ def _reset_state() -> None:
     _inflight.clear()
     _seen.clear()
     _rate.clear()
+    _post_cache.clear()
+    _last_enriched_post.clear()
     global _update_semaphore, _semaphore_loop
     _update_semaphore = None
     _semaphore_loop = None
@@ -297,6 +306,94 @@ def _attachment_summary(attachment: dict[str, Any]) -> dict[str, Any]:
         "has_url": bool(payload.get("url")),
         "has_token": bool(payload.get("token")),
     }
+
+
+def _format_timestamp(value: Any) -> str:
+    """MAX timestamp (ms) -> local ``YYYY-MM-DD HH:MM``."""
+    try:
+        ts = int(value)
+    except (TypeError, ValueError):
+        return "unknown time"
+    if ts <= 0:
+        return "unknown time"
+    return datetime.fromtimestamp(ts / 1000).strftime("%Y-%m-%d %H:%M")
+
+
+def _post_attachment_line(attachment: dict[str, Any]) -> str:
+    """One line about a post attachment; URL is enough for later fetching."""
+    payload = attachment.get("payload") or {}
+    parts = [f"type={attachment.get('type') or 'unknown'}"]
+    if payload.get("filename"):
+        parts.append(f"filename={payload['filename']}")
+    if payload.get("size") not in (None, ""):
+        parts.append(f"size={payload['size']}")
+    mime = payload.get("mime_type") or payload.get("content_type")
+    if mime:
+        parts.append(f"mime={mime}")
+    if payload.get("url"):
+        parts.append(f"url={payload['url']}")
+    return "- " + " | ".join(parts)
+
+
+async def _get_discussion_post(post_id: str) -> dict[str, Any] | None:
+    """Fetch the commented channel post, with an in-process TTL cache."""
+    now = time.monotonic()
+    cached = _post_cache.get(post_id)
+    if cached is not None:
+        fetched_at, message = cached
+        if now - fetched_at <= config.MAX_POST_CACHE_SECONDS:
+            _post_cache.move_to_end(post_id)
+            return message
+        _post_cache.pop(post_id, None)
+
+    bot = getattr(runtime, "bot", None)
+    if bot is None:
+        return None
+    try:
+        message = await bot.get_message(post_id)
+    except Exception as exc:
+        logger.warning(f"MAX: не удалось получить пост {post_id}: {exc}")
+        return None
+    if not message:
+        return None
+
+    _post_cache[post_id] = (now, message)
+    while len(_post_cache) > max(1, int(config.MAX_POST_CACHE_MAX)):
+        _post_cache.popitem(last=False)
+    return message
+
+
+def _format_discussion_post(
+    post_id: str,
+    message: dict[str, Any],
+) -> str:
+    """Prompt block describing the channel post a comment belongs to."""
+    body = message.get("body") or {}
+    sender = message.get("sender") or {}
+    sender_name = (
+        sender.get("name") or sender.get("first_name") or "channel"
+    )
+
+    bits = [f"post_id={post_id}", f"sender={sender_name}"]
+    time_str = _format_timestamp(message.get("timestamp"))
+    if time_str != "unknown time":
+        bits.append(f"time={time_str}")
+    if message.get("url"):
+        bits.append(f"url={message['url']}")
+
+    lines = ["[Post under discussion | " + " | ".join(bits) + "]"]
+    text = (body.get("text") or "").strip()
+    lines.append(text or "(без текста)")
+
+    attachments = [
+        attachment
+        for attachment in body.get("attachments") or []
+        if attachment.get("type") != "inline_keyboard"
+    ]
+    if attachments:
+        lines.append("[Post attachments]")
+        lines.extend(_post_attachment_line(a) for a in attachments)
+    return "\n".join(lines)
 
 
 def _new_batch(chat_id: str, post_id: str | None) -> _ChatBatch:
@@ -736,6 +833,14 @@ async def _prepare_message(
     user_id = data["user_id"]
     trusted = config.is_trusted(chat_id, str(user_id) if user_id else None)
 
+    discussion_post: str | None = None
+    post_id = data.get("post_id")
+    if post_id and _last_enriched_post.get(chat_id) != post_id:
+        post_message = await _get_discussion_post(post_id)
+        if post_message is not None:
+            discussion_post = _format_discussion_post(post_id, post_message)
+            _last_enriched_post[chat_id] = post_id
+
     voice_transcripts: list[str] = []
     downloaded: list[tuple[str, str, dict[str, Any]]] = []
     quoted_parts: list[str] = []
@@ -872,6 +977,8 @@ async def _prepare_message(
         notes.append(f"{att_type}: attachment type not processed")
 
     parts: list[str] = []
+    if discussion_post:
+        parts.append(discussion_post)
     if text:
         parts.append(text)
     if voice_transcripts:

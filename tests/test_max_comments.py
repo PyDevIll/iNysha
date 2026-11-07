@@ -73,6 +73,38 @@ class _FakeBot:
         return {"ok": True, "result": {"body": {"mid": "message-out"}}}
 
 
+class _PostBot:
+    """Бот, отдающий пост для [Post under discussion]."""
+
+    def __init__(self, message: dict[str, Any] | None) -> None:
+        self.message = message
+        self.calls: list[str] = []
+
+    async def get_message(self, message_id):
+        self.calls.append(str(message_id))
+        return self.message
+
+
+_POST_MESSAGE = {
+    "body": {
+        "mid": "mid.post-1",
+        "text": "Текст поста под комментарием",
+        "attachments": [
+            {
+                "type": "image",
+                "payload": {
+                    "url": "https://cdn.example/post.jpg",
+                    "filename": "post.jpg",
+                    "size": 1234,
+                },
+            }
+        ],
+    },
+    "sender": {"name": "Канал"},
+    "timestamp": 1790000000000,
+}
+
+
 class MaxCommentRoutingTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self._spy = _QueueSpy()
@@ -104,6 +136,80 @@ class MaxCommentRoutingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["post_id"], "mid.post-1")
         self.assertEqual(data["chat_type"], "channel")
         self.assertEqual(data["message_id"], "mid.c-1")
+
+    async def test_post_under_discussion_is_injected_once(self) -> None:
+        chat, post = "chan-1", "mid.post-1"
+        key = max_source._thread_key(chat, post)
+        bot = _PostBot(_POST_MESSAGE)
+
+        with mock.patch.object(
+            max_source.runtime, "bot", bot, create=True
+        ):
+            await max_source._process_update(
+                _comment_update(chat, post, "первый", "mid.c-1")
+            )
+            first = await max_source._flush_batch(key)
+            self.assertIsNotNone(first)
+            self.assertIn("[Post under discussion", first.text)
+            self.assertIn("Текст поста под комментарием", first.text)
+            self.assertIn("url=https://cdn.example/post.jpg", first.text)
+            max_source._finish_batch(key)
+
+            await max_source._process_update(
+                _comment_update(chat, post, "второй", "mid.c-2")
+            )
+            second = await max_source._flush_batch(key)
+
+        self.assertIsNotNone(second)
+        self.assertIn("второй", second.text)
+        self.assertNotIn("[Post under discussion", second.text)
+        self.assertEqual(bot.calls, [post])
+
+    async def test_new_post_is_enriched_again(self) -> None:
+        chat = "chan-1"
+        bot = _PostBot(_POST_MESSAGE)
+        first_post, second_post = "mid.post-1", "mid.post-2"
+
+        with mock.patch.object(
+            max_source.runtime, "bot", bot, create=True
+        ):
+            await max_source._process_update(
+                _comment_update(chat, first_post, "раз", "mid.c-1")
+            )
+            first = await max_source._flush_batch(
+                max_source._thread_key(chat, first_post)
+            )
+            max_source._finish_batch(max_source._thread_key(chat, first_post))
+
+            await max_source._process_update(
+                _comment_update(chat, second_post, "два", "mid.c-2")
+            )
+            second = await max_source._flush_batch(
+                max_source._thread_key(chat, second_post)
+            )
+
+        self.assertIn("[Post under discussion", first.text)
+        self.assertIn("[Post under discussion", second.text)
+        self.assertEqual(bot.calls, [first_post, second_post])
+
+    async def test_unavailable_post_does_not_block_comment(self) -> None:
+        chat, post = "chan-1", "mid.post-1"
+        bot = _PostBot(None)
+
+        with mock.patch.object(
+            max_source.runtime, "bot", bot, create=True
+        ):
+            await max_source._process_update(
+                _comment_update(chat, post, "вопрос", "mid.c-1")
+            )
+            request = await max_source._flush_batch(
+                max_source._thread_key(chat, post)
+            )
+
+        self.assertIsNotNone(request)
+        self.assertIn("вопрос", request.text)
+        self.assertNotIn("[Post under discussion", request.text)
+        self.assertEqual(bot.calls, [post])
 
     async def test_comment_reply_goes_to_comments_endpoint(self) -> None:
         chat, post = "chan-1", "mid.post-1"
@@ -250,9 +356,29 @@ class MaxCommentToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._bot._api.messages, [])
         self.assertIn("chan-1", ctx.sent_chats)
 
-    async def test_comment_under_other_post_does_not_suppress_final_reply(
-        self,
-    ) -> None:
+    async def test_send_comment_tool_defaults_to_current_post(self) -> None:
+        from server.context import RequestContext
+
+        ctx = RequestContext(
+            request_id="r1b",
+            source="max",
+            chat_id="chan-1",
+            post_id="mid.post-1",
+        )
+        result = await self._call(
+            ctx,
+            self._max_tools.max_send_comment_reply,
+            text="ответ",
+        )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(
+            self._bot._api.comments,
+            [("mid.post-1", "ответ", {"format": "markdown"})],
+        )
+        self.assertIn("chan-1", ctx.sent_chats)
+
+    async def test_comment_under_other_post_is_rejected(self) -> None:
         from server.context import RequestContext
 
         ctx = RequestContext(
@@ -268,9 +394,26 @@ class MaxCommentToolTest(unittest.IsolatedAsyncioTestCase):
             text="ответ",
         )
 
-        self.assertTrue(result["ok"])
-        self.assertEqual(self._bot._api.comments[0][0], "mid.post-2")
+        self.assertFalse(result["ok"])
+        self.assertIn("does not match", result["error"])
+        self.assertEqual(self._bot._api.comments, [])
         self.assertEqual(ctx.sent_chats, set())
+
+    async def test_send_comment_tool_requires_post_outside_comment_turn(
+        self,
+    ) -> None:
+        from server.context import RequestContext
+
+        ctx = RequestContext(request_id="r2b", source="max", chat_id="123")
+        result = await self._call(
+            ctx,
+            self._max_tools.max_send_comment_reply,
+            text="ответ",
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertIn("post_id is required", result["error"])
+        self.assertEqual(self._bot._api.comments, [])
 
     async def test_max_send_message_redirects_into_current_comment_thread(
         self,
@@ -313,6 +456,151 @@ class MaxCommentToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._bot._api.comments, [])
         self.assertEqual(self._bot._api.messages, [(123, "привет", {"format": "markdown"})])
 
+    async def test_max_mark_replied_suppresses_final_comment(self) -> None:
+        from server.context import RequestContext, current_request
+
+        ctx = RequestContext(
+            request_id="r5",
+            source="max",
+            chat_id="chan-1",
+            post_id="mid.post-1",
+        )
+        result = await self._call(ctx, self._max_tools.max_mark_replied)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(ctx.sent_chats, {"chan-1"})
+
+        bot = _FakeBot()
+        token = current_request.set(ctx)
+        try:
+            await MaxReply(bot, "chan-1", post_id="mid.post-1").send_text(
+                "отчёт"
+            )
+        finally:
+            current_request.reset(token)
+        self.assertEqual(bot.comments, [], "финальный комментарий подавлен")
+
+    async def test_max_mark_replied_normalises_post_id_to_channel(self) -> None:
+        from server.context import RequestContext
+
+        ctx = RequestContext(
+            request_id="r6",
+            source="max",
+            chat_id="chan-1",
+            post_id="mid.post-1",
+        )
+        result = await self._call(
+            ctx,
+            self._max_tools.max_mark_replied,
+            chat_id="mid.post-1",
+        )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["result"]["chat_id"], "chan-1")
+        self.assertEqual(ctx.sent_chats, {"chan-1"})
+
+    async def test_max_mark_replied_without_context_reports_error(self) -> None:
+        result = await self._max_tools.max_mark_replied()
+        self.assertFalse(result["ok"])
+        self.assertIn("chat_id is required", result["error"])
+
+
+class MaxReadToolsTest(unittest.IsolatedAsyncioTestCase):
+    class _Api:
+        def __init__(self) -> None:
+            self.message_list = [
+                {
+                    "body": {"mid": "mid.m1", "text": "старое сообщение"},
+                    "sender": {"name": "Автор"},
+                    "timestamp": 1790000000000,
+                }
+            ]
+
+        async def get_messages(self, chat_id, count=10):
+            return self.message_list
+
+    class _Bot:
+        def __init__(self) -> None:
+            self._api = MaxReadToolsTest._Api()
+            self.message = {
+                "body": {
+                    "mid": "mid.post-1",
+                    "text": "П" * 300,
+                    "attachments": [
+                        {
+                            "type": "image",
+                            "payload": {
+                                "url": "https://cdn.example/post.jpg",
+                                "token": "token-1",
+                                "filename": "post.jpg",
+                            },
+                        }
+                    ],
+                },
+                "sender": {"name": "Канал"},
+                "timestamp": 1790000000000,
+            }
+            self.comment_list = [
+                {
+                    "body": {"mid": "mid.c1", "text": "первый комментарий"},
+                    "sender": {"name": "Читатель"},
+                    "timestamp": 1790000060000,
+                }
+            ]
+
+        async def get_message(self, message_id):
+            return self.message
+
+        async def get_comments(self, post_id, count=50):
+            return self.comment_list
+
+    def setUp(self) -> None:
+        from builtin_tools import max_tools
+
+        self._max_tools = max_tools
+        self._bot = self._Bot()
+
+    async def _call(self, tool, **kwargs):
+        with mock.patch.object(
+            self._max_tools,
+            "_get_bot_from_registry",
+            return_value=self._bot,
+        ):
+            return await tool(**kwargs)
+
+    async def test_get_post_exposes_mid_and_attachment(self) -> None:
+        result = await self._call(
+            self._max_tools.max_get_post, post_id="mid.post-1"
+        )
+
+        self.assertTrue(result["ok"])
+        self.assertIn("mid=mid.post-1", result["text"])
+        self.assertIn("П" * 300, result["text"], "текст поста не обрезается")
+        self.assertIn("url=https://cdn.example/post.jpg", result["text"])
+        self.assertIn("token=token-1", result["text"])
+        self.assertEqual(result["post_id"], "mid.post-1")
+
+    async def test_get_comments_exposes_comment_mids(self) -> None:
+        result = await self._call(
+            self._max_tools.max_get_comments, post_id="mid.post-1"
+        )
+
+        self.assertTrue(result["ok"])
+        self.assertIn("mid=mid.c1", result["text"])
+        self.assertIn("Читатель", result["text"])
+        self.assertIn("первый комментарий", result["text"])
+        self.assertRegex(result["text"], r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]")
+
+    async def test_get_messages_exposes_mid_and_datetime(self) -> None:
+        result = await self._call(
+            self._max_tools.max_get_messages, chat_id="123", count=5
+        )
+
+        self.assertTrue(result["ok"])
+        self.assertIn("mid=mid.m1", result["text"])
+        self.assertIn("Автор", result["text"])
+        self.assertRegex(result["text"], r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]")
+
 
 class CommentApiTest(unittest.IsolatedAsyncioTestCase):
     async def test_send_comment_to_post_drops_attachments(self) -> None:
@@ -354,6 +642,45 @@ class CommentApiTest(unittest.IsolatedAsyncioTestCase):
         _post_id, sent_text, extra = api.send_comment_to_post.call_args.args
         self.assertLessEqual(len(sent_text), 4000 + len("\n\n... (truncated)"))
         self.assertEqual(extra, {"format": "markdown"})
+
+    async def test_get_message_accepts_raw_and_wrapped(self) -> None:
+        api = MAXBotApi("dummy-token")
+        raw = {"body": {"mid": "mid.1"}, "timestamp": 1}
+
+        async def raw_request(method, path, query=None, body=None):
+            self.assertEqual(path, "/messages/mid.1")
+            return raw
+
+        with mock.patch.object(api, "_request", raw_request):
+            self.assertEqual(await api.get_message("mid.1"), raw)
+
+        async def wrapped_request(method, path, query=None, body=None):
+            return {"message": raw}
+
+        with mock.patch.object(api, "_request", wrapped_request):
+            self.assertEqual(await api.get_message("mid.1"), raw)
+
+        async def failed_request(method, path, query=None, body=None):
+            return {"ok": False, "error": "not found"}
+
+        with mock.patch.object(api, "_request", failed_request):
+            self.assertIsNone(await api.get_message("mid.1"))
+
+    async def test_get_comments_endpoint_and_query(self) -> None:
+        api = MAXBotApi("dummy-token")
+        captured: dict[str, Any] = {}
+
+        async def fake_request(method, path, query=None, body=None):
+            captured.update(method=method, path=path, query=query, body=body)
+            return {"messages": [{"body": {"mid": "mid.c1"}}]}
+
+        with mock.patch.object(api, "_request", fake_request):
+            comments = await api.get_comments("mid.post-1", count=500)
+
+        self.assertEqual(captured["method"], "GET")
+        self.assertEqual(captured["path"], "/messages/mid.post-1/comments")
+        self.assertEqual(captured["query"], {"count": 100})
+        self.assertEqual(comments, [{"body": {"mid": "mid.c1"}}])
 
 
 if __name__ == "__main__":

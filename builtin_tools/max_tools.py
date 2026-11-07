@@ -9,9 +9,8 @@ Provides agent‑accessible tools for:
 
 from __future__ import annotations
 
-import json
-
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
@@ -39,6 +38,64 @@ def _delivery_failure(reason: Optional[str]) -> dict[str, Any]:
         "retry_same_turn": False,
         "hint": _DELIVERY_HINT,
     }
+
+
+def _format_timestamp(value: Any) -> str:
+    """MAX timestamp (ms) -> local ``YYYY-MM-DD HH:MM:SS``."""
+    try:
+        ts = int(value)
+    except (TypeError, ValueError):
+        return "unknown time"
+    if ts <= 0:
+        return "unknown time"
+    return datetime.fromtimestamp(ts / 1000).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _attachment_meta(attachment: dict[str, Any]) -> dict[str, Any]:
+    """Attachment with its payload, minus UI-only keyboards."""
+    return {
+        "type": attachment.get("type"),
+        "payload": attachment.get("payload") or {},
+    }
+
+
+def _format_attachment_meta(attachment: dict[str, Any]) -> str:
+    payload = attachment.get("payload") or {}
+    parts = [f"type={attachment.get('type') or 'unknown'}"]
+    for key in ("filename", "size", "mime_type", "content_type", "url", "token"):
+        value = payload.get(key)
+        if value not in (None, ""):
+            parts.append(f"{key}={value}")
+    return "- " + " | ".join(parts)
+
+
+def _format_message_line(
+    message: dict[str, Any],
+    text_limit: Optional[int] = 200,
+    with_attachments: bool = True,
+) -> str:
+    """Human-readable one-line message summary with mid and date/time."""
+    body = message.get("body") or {}
+    sender = message.get("sender") or {}
+    sender_name = sender.get("name") or sender.get("first_name") or "Unknown"
+    mid = body.get("mid") or message.get("mid") or "?"
+    text = body.get("text") or ""
+    if text_limit is not None and len(text) > text_limit:
+        text = text[:text_limit] + "…"
+
+    line = (
+        f"[{_format_timestamp(message.get('timestamp'))}] "
+        f"mid={mid} | {sender_name}: {text}"
+    )
+    if with_attachments:
+        types = [
+            attachment.get("type")
+            for attachment in body.get("attachments") or []
+            if attachment.get("type") and attachment.get("type") != "inline_keyboard"
+        ]
+        if types:
+            line += f" | attachments={','.join(types)}"
+    return line
 
 
 # ----------------------------------------------------------------------
@@ -309,7 +366,9 @@ async def max_send_message(
             "MAX tool: max_send_message в треде комментариев -> "
             f"комментарий к post_id={current_post_id}"
         )
-        result = await max_send_comment_reply(current_post_id, text, format)
+        result = await max_send_comment_reply(
+            text, post_id=current_post_id, format=format
+        )
         if isinstance(result, dict):
             result.setdefault("delivered_as", "comment")
         return result
@@ -331,30 +390,58 @@ async def max_send_message(
 
 
 async def max_send_comment_reply(
-    post_id: str,
     text: str,
+    post_id: Optional[str] = None,
     format: str = "markdown",
 ) -> dict[str, Any]:
     """Send a comment under a MAX channel post.
 
-    Use this when the incoming message header contains ``channel_comment=true``
-    and ``post_id=...``.  A comment has no attachments; for files/voice use a
-    normal chat (``max_send_file`` / ``max_send_voice``).
+    Use this when the incoming message header contains ``channel_comment=true``.
+    A comment has no attachments; for files/voice use a normal chat
+    (``max_send_file`` / ``max_send_voice``).
 
     Args:
-        post_id: ``mid`` of the channel post (from the header), not the comment.
         text: Comment text.
+        post_id: Optional. Prefer omitting it: the current ``comment_created``
+            turn already knows its post, and the default is exactly that post.
+            Provide it only to target another post explicitly.
         format: "markdown" (default) or "plain".
 
     Returns:
         dict: {"ok": True, "result": {...}} on success,
               {"ok": False, "error": "..."} on failure.
     """
-    post_id = str(post_id or "").strip()
-    if not post_id:
-        return {"ok": False, "error": "post_id is required"}
     if not text:
         return {"ok": False, "error": "text is required"}
+
+    try:
+        from server.context import get_request_context
+
+        ctx = get_request_context()
+    except Exception:
+        ctx = None
+
+    current_post_id = (
+        str(ctx.post_id) if ctx is not None and ctx.post_id else None
+    )
+    requested = str(post_id).strip() if post_id else ""
+    if requested and current_post_id and requested != current_post_id:
+        return {
+            "ok": False,
+            "error": (
+                "post_id does not match the current comment thread; "
+                "omit it to reply under the post this comment belongs to"
+            ),
+        }
+    target_post_id = requested or current_post_id
+    if not target_post_id:
+        return {
+            "ok": False,
+            "error": (
+                "not in a channel comment turn; post_id is required "
+                "(use max_send_message for a regular chat)"
+            ),
+        }
 
     bot = _get_bot_from_registry()
     if bot is None:
@@ -365,15 +452,26 @@ async def max_send_comment_reply(
         extra["format"] = "markdown"
 
     logger.info(
-        f"MAX tool: comment to post_id={post_id}: {text[:50]}..."
+        f"MAX tool: comment to post_id={target_post_id}: {text[:50]}..."
     )
-    result = await bot._api.send_comment_to_post(post_id, text, extra)
+    result = await bot._api.send_comment_to_post(target_post_id, text, extra)
     message = sent_message(result)
     if message:
-        _mark_current_thread_replied(post_id)
+        # Единственный writer — _mark_chat_replied(). Помечаем канал только
+        # когда ответили в текущем треде; явный комментарий под чужим постом
+        # не должен подавлять финальный ответ хода.
+        if (
+            ctx is not None
+            and ctx.chat_id
+            and current_post_id
+            and target_post_id == current_post_id
+        ):
+            _mark_chat_replied(ctx.chat_id)
         return {"ok": True, "result": message, "delivered_as": "comment"}
     reason = delivery_error(result)
-    logger.warning(f"MAX tool: comment to post_id={post_id} failed: {reason}")
+    logger.warning(
+        f"MAX tool: comment to post_id={target_post_id} failed: {reason}"
+    )
     return _delivery_failure(reason)
 
 
@@ -404,34 +502,167 @@ async def max_get_messages(
 
     try:
         messages = await bot._api.get_messages(int(chat_id), count=count)
-        # Format messages into a readable string (the agent gets a string anyway)
         if not messages:
             return {"ok": True, "messages": [], "text": "No messages found."}
-        # Build a human-readable summary
-        lines = []
-        for msg in messages:
-            body = msg.get('body', {})
-            logger.debug(f"[MAX] Raw message: {json.dumps(msg, ensure_ascii=False, default=str)}")
-            if 'attachments' in body:
-                for att in body['attachments']:
-                    logger.debug(f"[MAX] Attachment type={att.get('type')} payload={att.get('payload')}")
-            text = body.get('text', '')
-            sender = msg.get('sender', {})
-            sender_name = sender.get('name') or sender.get('first_name', 'Unknown')
-            timestamp = msg.get('timestamp', 0)
-            # Convert timestamp to datetime (assuming milliseconds)
-            if timestamp:
-                from datetime import datetime
-                dt = datetime.fromtimestamp(timestamp / 1000)
-                time_str = dt.strftime('%Y-%m-%d %H:%M:%S')
-            else:
-                time_str = 'unknown time'
-            lines.append(f"[{time_str}] {sender_name}: {text[:200]}")
+        lines = [_format_message_line(msg) for msg in messages]
         text = "\n".join(lines)
         return {"ok": True, "messages": messages, "text": text}
     except Exception as e:
         logger.error(f"get_messages error: {e}")
         return {"ok": False, "error": str(e)}
+
+
+async def max_get_post(
+    post_id: str,
+    download_attachments: bool = False,
+) -> dict[str, Any]:
+    """Read a channel post by its ``post_id`` (mid) from a comment header.
+
+    Use it to see the post text and its attachments when the automatic
+    ``[Post under discussion]`` block is missing, truncated or out of context.
+    Comments themselves have no attachments; files/images on the post can be
+    downloaded by setting ``download_attachments=True``.
+
+    Args:
+        post_id: ``mid`` of the post (the ``post_id=...`` value in the header).
+        download_attachments: If true, download post attachments into the
+            instance downloads directory and return local paths.
+    """
+    post_id = str(post_id or "").strip()
+    if not post_id:
+        return {"ok": False, "error": "post_id is required"}
+
+    bot = _get_bot_from_registry()
+    if bot is None:
+        return {"ok": False, "error": "MAX bot not available"}
+
+    try:
+        message = await bot.get_message(post_id)
+    except Exception as exc:
+        logger.error(f"get_post error: {exc}")
+        return {"ok": False, "error": str(exc)}
+    if not message:
+        return {
+            "ok": False,
+            "error": f"post {post_id} not found or not accessible",
+        }
+
+    body = message.get("body") or {}
+    attachments = [
+        _attachment_meta(attachment)
+        for attachment in body.get("attachments") or []
+        if attachment.get("type") != "inline_keyboard"
+    ]
+
+    text = _format_message_line(
+        message, text_limit=None, with_attachments=False
+    )
+    if attachments:
+        text += "\n[Attachments]\n" + "\n".join(
+            _format_attachment_meta(attachment)
+            for attachment in attachments
+        )
+
+    downloaded: list[dict[str, Any]] = []
+    if download_attachments:
+        from server import config as app_config
+
+        for attachment in attachments:
+            att_type = attachment.get("type")
+            payload = attachment.get("payload") or {}
+            if att_type not in ("image", "video", "file", "audio"):
+                continue
+            token = payload.get("token") or ""
+            url = payload.get("url")
+            if not token and not url:
+                continue
+            limit = (
+                app_config.MAX_AUDIO_MAX_BYTES
+                if att_type == "audio"
+                else app_config.MAX_ATTACHMENT_MAX_BYTES
+            )
+            result = await bot.download_file(
+                token,
+                str(app_config.DOWNLOADS_DIR),
+                url=url,
+                max_bytes=limit,
+            )
+            if result.get("ok"):
+                downloaded.append(
+                    {
+                        "type": att_type,
+                        "path": result.get("path"),
+                        "file_name": result.get("file_name"),
+                    }
+                )
+            else:
+                downloaded.append(
+                    {
+                        "type": att_type,
+                        "error": result.get("error") or "download failed",
+                    }
+                )
+        if downloaded:
+            text += "\n[Downloaded attachments]\n" + "\n".join(
+                (
+                    f"- {item['path']} | type={item['type']}"
+                    if item.get("path")
+                    else f"- {item['type']} | error={item.get('error')}"
+                )
+                for item in downloaded
+            )
+
+    return {
+        "ok": True,
+        "post_id": post_id,
+        "message": message,
+        "attachments": attachments,
+        "downloaded": downloaded,
+        "text": text,
+    }
+
+
+async def max_get_comments(
+    post_id: str,
+    count: int = 50,
+) -> dict[str, Any]:
+    """Read top-level comments under a channel post by its ``post_id`` (mid).
+
+    MAX has no comment threads: every comment under a post is top-level.
+    Each line contains the comment ``mid``, sender and date/time.
+
+    Args:
+        post_id: ``mid`` of the channel post.
+        count: Number of comments to fetch (1-100, default 50).
+    """
+    post_id = str(post_id or "").strip()
+    if not post_id:
+        return {"ok": False, "error": "post_id is required"}
+    count = min(max(int(count), 1), 100)
+
+    bot = _get_bot_from_registry()
+    if bot is None:
+        return {"ok": False, "error": "MAX bot not available"}
+
+    try:
+        comments = await bot.get_comments(post_id, count=count)
+    except Exception as exc:
+        logger.error(f"get_comments error: {exc}")
+        return {"ok": False, "error": str(exc)}
+
+    if not comments:
+        return {"ok": True, "comments": [], "text": "No comments found."}
+    text = "\n".join(
+        _format_message_line(comment, with_attachments=False)
+        for comment in comments
+    )
+    return {
+        "ok": True,
+        "post_id": post_id,
+        "comments": comments,
+        "count": len(comments),
+        "text": text,
+    }
 # ----------------------------------------------------------------------
 # Helper
 # ----------------------------------------------------------------------
@@ -446,21 +677,47 @@ def _get_bot_from_registry():
 
 
 async def max_mark_replied(
-    chat_id: str,
+    chat_id: Optional[str] = None,
     reason: str = "",
 ) -> dict[str, Any]:
-    """Mark a MAX chat as answered for the current turn without sending anything.
+    """Mark a MAX chat (or channel comment thread) as answered without sending.
 
     The worker sends the agent's final text through ``MaxReply.send_text``, which
     skips any chat already present in ``ctx.sent_chats``. This tool only adds the
-    chat to that set, so the final reply is suppressed and no message is posted.
-    Useful for channel/group noise and untrusted sources, where replying would
-    bounce back as a new webhook and create a loop.
-    """
-    if not chat_id:
-        return {"ok": False, "error": "chat_id is required"}
+    chat to that set, so the final reply is suppressed and no message/comment is
+    posted. Useful for channel/group noise and untrusted sources, where replying
+    would bounce back as a new webhook and create a loop.
 
-    chat_key = str(chat_id)
+    In a channel comment turn the header carries both ``chat_id`` (the channel)
+    and ``post_id``. Omit ``chat_id`` to use the current chat; if the post id is
+    passed by mistake, it is normalised to the channel id.
+    """
+    try:
+        from server.context import get_request_context
+
+        ctx = get_request_context()
+    except Exception:
+        ctx = None
+
+    chat_key = str(chat_id).strip() if chat_id else ""
+    if not chat_key and ctx is not None and ctx.chat_id:
+        chat_key = str(ctx.chat_id)
+    # В треде комментариев post_id — не chat_id: молчание относится к каналу,
+    # иначе MaxReply не найдёт пометку и всё равно отправит финальный ответ.
+    if (
+        chat_key
+        and ctx is not None
+        and ctx.post_id
+        and ctx.chat_id
+        and chat_key == str(ctx.post_id)
+    ):
+        chat_key = str(ctx.chat_id)
+    if not chat_key:
+        return {
+            "ok": False,
+            "error": "chat_id is required outside an active chat turn",
+        }
+
     _mark_chat_replied(chat_key)
     logger.info(
         f"max_mark_replied: chat {chat_key} silenced for this turn"
@@ -514,23 +771,6 @@ def _current_post_id(chat_id) -> Optional[str]:
     ):
         return None
     return str(ctx.post_id)
-
-
-def _mark_current_thread_replied(post_id) -> None:
-    """Подавить финальный ответ, только если ответили в текущем треде.
-
-    Комментарий под другим постом того же канала не должен глушить финальный
-    ответ на исходный комментарий.
-    """
-    try:
-        from server.context import get_request_context
-    except Exception:
-        return
-    ctx = get_request_context()
-    if ctx is None or not ctx.post_id or not ctx.chat_id:
-        return
-    if str(ctx.post_id) == str(post_id):
-        ctx.sent_chats.add(str(ctx.chat_id))
 
 
 # ----------------------------------------------------------------------
@@ -625,16 +865,17 @@ TOOL_DEFINITIONS: list[tuple] = [
         "max_send_comment_reply",
         max_send_comment_reply,
         "Send a text comment under a MAX channel post. Use it when the incoming "
-        "message header contains `channel_comment=true` and `post_id=...`: a comment "
-        "reply must go to POST /messages/{post_id}/comments, not to the channel as a "
-        "new post. Comments cannot carry attachments. `post_id` is the post's mid, "
-        "not the comment's mid.",
+        "message header contains `channel_comment=true`: a comment reply must go to "
+        "POST /messages/{post_id}/comments, not to the channel as a new post. "
+        "`post_id` is optional — PREFER OMITTING IT so the current comment's post is "
+        "used automatically; pass it only to target another post explicitly. "
+        "Comments cannot carry attachments.",
         {
             "type": "object",
             "properties": {
                 "post_id": {
                     "type": "string",
-                    "description": "mid of the channel post from the `post_id=...` part of the header",
+                    "description": "Optional. Prefer omitting: defaults to the post of the current comment_created turn. Provide only to target another post explicitly.",
                 },
                 "text": {
                     "type": "string",
@@ -646,37 +887,36 @@ TOOL_DEFINITIONS: list[tuple] = [
                     "enum": ["markdown", "plain"],
                 },
             },
-            "required": ["post_id", "text"],
+            "required": ["text"],
         },
     ),
     (
         "max_mark_replied",
         max_mark_replied,
-        "Mark a MAX chat as already answered for the current turn WITHOUT sending anything. "
-        "The worker's final reply is then suppressed for that chat. Use it when the incoming "
-        "message needs no visible answer (channel/group noise, service banners, untrusted "
-        "sources) so that the agent does not bounce a reply back and trigger a webhook loop. "
-        "The mark lives only for the current turn.",
+        "Mark a MAX chat or channel comment thread as already answered for the current turn "
+        "WITHOUT sending anything. The worker's final reply is then suppressed for that chat "
+        "(including the final comment under the current post). Use it when the incoming message "
+        "needs no visible answer (channel/group noise, service banners, untrusted sources). "
+        "Omit `chat_id` to use the current chat/thread. The mark lives only for the current turn.",
         {
             "type": "object",
             "properties": {
                 "chat_id": {
                     "type": "string",
-                    "description": "MAX chat ID to silence for this turn (numeric string, may be negative for channels)",
+                    "description": "Optional MAX chat ID to silence (numeric string, may be negative for channels). Omit to use the current chat; in a comment thread this is the channel id, not post_id.",
                 },
                 "reason": {
                     "type": "string",
                     "description": "Optional short reason, logged for diagnostics",
                 },
             },
-            "required": ["chat_id"],
         },
     ),
     (
         "max_get_messages",
         max_get_messages,
         "Retrieve the last N messages from a MAX chat by chat ID. "
-        "Returns a human‑readable list of messages with sender, timestamp, and text. "
+        "Each line contains the message mid, sender, date/time and text. "
         "Useful for catching up on conversation history or analyzing recent activity.",
         {
             "type": "object",
@@ -693,6 +933,51 @@ TOOL_DEFINITIONS: list[tuple] = [
                 },
             },
             "required": ["chat_id"],
+        },
+    ),
+    (
+        "max_get_post",
+        max_get_post,
+        "Read a channel post by its `post_id` (mid) from a `comment_created` header. "
+        "Returns the full post text, date/time, sender and attachments. Use it when the "
+        "automatic `[Post under discussion]` block is missing or you need the post's "
+        "attachment URLs/tokens. Set `download_attachments=true` to save files locally.",
+        {
+            "type": "object",
+            "properties": {
+                "post_id": {
+                    "type": "string",
+                    "description": "mid of the channel post (the `post_id=...` value in the header)",
+                },
+                "download_attachments": {
+                    "type": "boolean",
+                    "description": "Download post attachments into the instance downloads directory (default false)",
+                },
+            },
+            "required": ["post_id"],
+        },
+    ),
+    (
+        "max_get_comments",
+        max_get_comments,
+        "Read top-level comments under a channel post by `post_id` (mid). "
+        "MAX has no comment threads; all comments are top-level. "
+        "Each line contains the comment mid, sender, date/time and text.",
+        {
+            "type": "object",
+            "properties": {
+                "post_id": {
+                    "type": "string",
+                    "description": "mid of the channel post",
+                },
+                "count": {
+                    "type": "integer",
+                    "description": "Number of comments to fetch (1–100, default 50)",
+                    "minimum": 1,
+                    "maximum": 100,
+                },
+            },
+            "required": ["post_id"],
         },
     ),
 ]
