@@ -32,6 +32,7 @@ import asyncio
 import glob
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -94,7 +95,7 @@ class ToolRegistry:
     """
 
     def __init__(self, allowed: tuple[str, ...] = TOOL_NAMES) -> None:
-        from builtin_tools import additional_tools, edit_tools, fs_tools
+        from builtin_tools import additional_tools, edit_tools, fs_tools, tavily_tools
 
         self._tools: dict[str, tuple[Any, str, dict]] = {}
         for module in (fs_tools, edit_tools, additional_tools, tavily_tools):
@@ -317,6 +318,28 @@ class CliAgent:
 # ── Ввод-вывод ─────────────────────────────────────────────────────────
 
 
+SERVICE_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"готово\b[^\n]*"
+    r"|done\b[^\n]*"
+    r"|файл\s+`[^`]+`\s+записан[^\n]*"
+    r"|\*\*?файл\*\*?\s+`[^`]+`\s+записан[^\n]*"
+    r"|записан[оа]?\s+в\s+файл[^\n]*"
+    r"|сохранен[оа]?\s+в\s+файл[^\n]*"
+    r")\s*$",
+    re.IGNORECASE,
+)
+
+
+def strip_service_lines(text: str) -> str:
+    """Убрать служебные отчёты вида «готово, N символов» / «файл X записан»."""
+    if not text:
+        return text
+    kept = [line for line in text.splitlines() if not SERVICE_LINE_RE.match(line)]
+    cleaned = "\n".join(kept).strip()
+    return cleaned if cleaned else text
+
+
 def write_output(text: str, target: str) -> Optional[Path]:
     """Записать результат атомарно; '-' означает stdout. Вернуть путь."""
     if target == "-":
@@ -463,7 +486,7 @@ async def amain(ns: argparse.Namespace, client: Any = None) -> str:
         tool_output_limit=ns.tool_output_limit,
         registry=registry,
     )
-    answer = await agent.run(messages)
+    answer = strip_service_lines(await agent.run(messages))
 
     written = write_output(answer, ns.output_file)
     if not ns.quiet:
