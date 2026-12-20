@@ -9,15 +9,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from openai import AsyncOpenAI
 from loguru import logger
+from lib.deepseek_api import DEEPSEEK_FLASH, make_deepseek_client
 
 from context_manager import ContextPool
 from tool_registry import get_registry
 from lib.sounds import play_delivered_sound
 
 LLM_MAX_OUTPUT_TOKENS = 30000
-LLM_MODEL = "gpt://b1gnlerh4pfcjm4hjko3/deepseek-v4-flash/latest"
+LLM_MODEL = DEEPSEEK_FLASH  # canonical DeepSeek id ("deepseek-v4-flash" is a legacy alias)
 
 def construct_history(prompts_list: list[tuple[str, Optional[str]]]) -> list[dict]:
     """Build base prompt messages from text/file tuples."""
@@ -67,6 +67,31 @@ def validate_message_sequence(messages: list[dict]) -> None:
                 )
 
 
+def _classify_tool_result(result) -> tuple[str, str]:
+    """Return ("ok"|"error", short_detail) for a tool result string."""
+    if not isinstance(result, str):
+        return "ok", ""
+    s = result.strip()
+    low = s.lower()
+    if low.startswith("error"):
+        return "error", s[:160]
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            data = json.loads(s)
+            if isinstance(data, dict):
+                if data.get("error"):
+                    return "error", str(data["error"])[:160]
+                rc = data.get("returncode")
+                if rc not in (None, 0):
+                    detail = (data.get("stderr") or data.get("stdout") or "").strip()
+                    return "error", (detail or f"returncode {rc}")[:160]
+        except Exception:
+            pass
+    if "timeout" in low and "exceeded" in low:
+        return "error", s[:160]
+    return "ok", ""
+
+
 class Agent:
     """Async reasoning agent with hot-reload tools, crash recovery, and layered context."""
 
@@ -78,12 +103,10 @@ class Agent:
         last_memory: Optional[list] = None,
         use_tools: bool = True,
         save_history: bool = True,
-        base_url: str = "https://ai.api.cloud.yandex.net/v1",
+        base_url: Optional[str] = None,
     ):
         self.name = name
-        # api_key = os.environ.get(f'DEEPSEEK_API_KEY_{self.name}') or os.environ.get('DEEPSEEK_API_KEY', '')
-        api_key = os.getenv("YANDEXGPT_API_KEY")
-        self._client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+        self._client = make_deepseek_client(name=self.name, base_url=base_url)
         self._system_prompt = {"role": "system", "name": "Creator", "content": system_prompt}
         self._base_prompts = base_prompts or []
         self._last_memory = last_memory or []
@@ -91,6 +114,11 @@ class Agent:
         self._save_history = save_history
         self._helper_agent: Optional[Agent] = None
         self.messages = ContextPool()
+        self.executed_tools: set = set()
+        self.run_events: list[dict] = []
+        self._active_task: Optional[asyncio.Task] = None
+        self._cancelled_by_user: bool = False
+        self._run_finished: Optional[asyncio.Event] = None
 
         # Load last memory into context (from previous compression)
         if self._last_memory:
@@ -110,6 +138,7 @@ class Agent:
     async def _execute_single_tool(self, tool_call, user_request: str = "") -> dict:
         """Execute one tool call and return the result message."""
         func_name = tool_call.function.name
+        self.executed_tools.add(func_name)
         registry = get_registry()   # always live
         logger.debug(f"_execute_single_tool: '{func_name}' | registry v{registry._version} | tools: {len(registry._tools)}")
         if func_name not in registry._tools:
@@ -118,6 +147,9 @@ class Agent:
             args = json.loads(tool_call.function.arguments)
         except json.JSONDecodeError as e:
             logger.error(f"JSON parse error for {func_name}: {e}")
+            self.run_events.append({
+                "tool": func_name, "status": "error", "detail": f"invalid JSON: {e}"[:160],
+            })
             return {
                 "tool_call_id": tool_call.id,
                 "role": "tool",
@@ -133,6 +165,9 @@ class Agent:
             )
         except asyncio.TimeoutError:
             logger.error(f"Tool '{func_name}' timed out after 120s")
+            self.run_events.append({
+                "tool": func_name, "status": "timeout", "detail": "timeout >120s",
+            })
             return {
                 "tool_call_id": tool_call.id,
                 "role": "tool",
@@ -140,7 +175,26 @@ class Agent:
                 "content": f"Error: tool '{func_name}' timed out (>120s). "
                            f"Try narrowing the search scope.",
             }
+        except asyncio.CancelledError:
+            logger.info(f"Tool '{func_name}' interrupted by user command 'Стоп'")
+            self.run_events.append({
+                "tool": func_name, "status": "cancelled", "detail": "прервано командой Стоп",
+            })
+            raise
+        except Exception as e:
+            logger.error(f"Tool '{func_name}' failed: {e}")
+            self.run_events.append({
+                "tool": func_name, "status": "error", "detail": str(e)[:160],
+            })
+            return {
+                "tool_call_id": tool_call.id,
+                "role": "tool",
+                "name": func_name,
+                "content": f"Error: {e}",
+            }
 
+        status, detail = _classify_tool_result(result)
+        self.run_events.append({"tool": func_name, "status": status, "detail": detail})
         return {
             "tool_call_id": tool_call.id,
             "role": "tool",
@@ -294,14 +348,19 @@ class Agent:
             logger.debug(f"llm_request: passing {len(tools)} tools to API: {[t['function']['name'] for t in tools]}")
 
         try:
-            response = await self._client.chat.completions.create(
+            # deepseek-harness is synchronous; run it off the event loop.
+            result = await asyncio.to_thread(
+                self._client.chat,
                 model=LLM_MODEL,
                 messages=messages,
                 tools=tools or None,
-                stream=False,
                 max_tokens=LLM_MAX_OUTPUT_TOKENS,
                 temperature=1.0,
-                # extra_body={"thinking": {"type": "enabled"} if enable_reasoning else {"type": "disabled"}}
+                extra_body={
+                    "thinking": {
+                        "type": "enabled" if enable_reasoning else "disabled"
+                    }
+                },
             )
         except Exception as e:
             logger.exception(f"LLM API call failed: {e}")
@@ -310,26 +369,112 @@ class Agent:
                 json.dump(messages, f, indent=2, default=str)
             raise
 
-        if response is None:
-            raise ValueError("API returned None response")
-        if not hasattr(response, "choices") or not response.choices:
-            raise ValueError(f"Response missing 'choices': {response}")
+        if not result or not result.get("message"):
+            logger.error(f"LLM response has no message: {result}")
+            raise ValueError(f"Invalid LLM response: {result}")
 
-        response_dict = response.model_dump()
-        if not response_dict.get("choices"):
-            logger.error(f"LLM response has no choices: {response_dict}")
-            raise ValueError(f"Invalid LLM response: {response_dict}")
-        return response_dict
+        if result.get("salvage"):
+            logger.info(
+                f"deepseek-harness salvaged tool calls from content "
+                f"(pattern={result['salvage'].get('pattern')})"
+            )
+        if result.get("usage"):
+            logger.debug(f"deepseek-harness usage: {result['usage']}")
+
+        return {
+            "choices": [
+                {
+                    "message": result["message"],
+                    "finish_reason": result.get("finish_reason"),
+                }
+            ],
+            "usage": result.get("usage"),
+        }
 
     async def run(self, initial_user_request: str = "", reasoning_callback=None) -> str:
+        """Main agent entry point. Runs the loop in an interruptible child task."""
+        self.run_events = []
+        self._cancelled_by_user = False
+        self._run_finished = asyncio.Event()
+        runner = asyncio.create_task(self._run_impl(initial_user_request, reasoning_callback))
+        self._active_task = runner
+        try:
+            return await runner
+        except asyncio.CancelledError:
+            self._cleanup_dangling_tool_calls()
+            if self._cancelled_by_user:
+                logger.info("Agent run cancelled by user command 'Стоп'")
+                return ""
+            raise
+        finally:
+            self._active_task = None
+            try:
+                self._run_finished.set()
+            except Exception:
+                pass
+
+    async def cancel_current_run(self) -> bool:
+        """Interrupt the current run (stop reasoning/code work). True if it was active."""
+        runner = self._active_task
+        if runner is None or runner.done():
+            return False
+        self._cancelled_by_user = True
+        runner.cancel()
+        try:
+            await asyncio.gather(runner, return_exceptions=True)
+        except Exception:
+            pass
+        if self._run_finished is not None:
+            try:
+                await asyncio.wait_for(self._run_finished.wait(), timeout=3.0)
+            except Exception:
+                pass
+        return True
+
+    def _cleanup_dangling_tool_calls(self) -> None:
+        """Append synthetic tool results for tool_calls interrupted before answers."""
+        try:
+            entries = self.messages._all_entries
+        except Exception:
+            return
+        answered: set = set()
+        idx = len(entries) - 1
+        pending_calls = None
+        while idx >= 0:
+            e = entries[idx]
+            if e.role == "tool" and e.tool_call_id:
+                answered.add(e.tool_call_id)
+                idx -= 1
+                continue
+            if e.role == "assistant" and e.tool_calls:
+                pending_calls = e.tool_calls
+            break
+        if not pending_calls:
+            return
+        for tc in pending_calls:
+            tc_id = tc.get("id")
+            if tc_id and tc_id not in answered:
+                name = (tc.get("function") or {}).get("name", "")
+                try:
+                    self.messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "name": name,
+                        "content": "Cancelled by user command 'Стоп'.",
+                    }, save=False)
+                except Exception as e:
+                    logger.error(f"Failed to clean dangling tool call {tc_id}: {e}")
+
+    async def _run_impl(self, initial_user_request: str = "", reasoning_callback=None) -> str:
         """
         Main agent loop.
         Returns final response text.
         reasoning_callback: async callable(thought_text) for live reasoning output.
         """
-        max_iterations = 15
+        max_iterations = 100
         iteration = 0
         enable_reasoning = bool(reasoning_callback)
+        self.executed_tools = set()
 
         # Add user message to context
         if initial_user_request:

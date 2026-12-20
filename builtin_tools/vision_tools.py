@@ -1,4 +1,4 @@
-"""Vision tools using DeepSeek (OpenAI-compatible API)."""
+"""Vision tools using the DeepSeek API via deepseek-harness."""
 
 import base64
 import mimetypes
@@ -11,27 +11,20 @@ import mss.tools
 import io
 from PIL import Image
 
-from openai import AsyncOpenAI
+from deepseek_harness import assert_multimodal_shape
 from loguru import logger
 import atexit
 
-DEEPSEEK_MODEL = "deepseek-flash"
+from lib.deepseek_api import DEEPSEEK_VISION_MODEL, make_deepseek_client
+
+DEEPSEEK_MODEL = DEEPSEEK_VISION_MODEL
 DEEPSEEK_MAX_TOKENS = 2048
 _mss_instance = None
 
-def _get_env_or_raise(key: str) -> str:
-    value = os.environ.get(key)
-    if not value:
-        raise ValueError(f"Environment variable {key} is not set")
-    return value
 
-
-def _deepseek_client() -> AsyncOpenAI:
-    """Build an OpenAI-compatible client for the DeepSeek vision endpoint."""
-    return AsyncOpenAI(
-        api_key=_get_env_or_raise("DEEPSEEK_API_KEY"),
-        base_url=_get_env_or_raise("DEEPSEEK_API_ENDPOINT"),
-    )
+def _deepseek_client():
+    """Build a deepseek-harness client from the available DeepSeek API config."""
+    return make_deepseek_client()
 
 
 # Add the multi-image API caller
@@ -42,19 +35,22 @@ async def _call_deepseek_vision(image_urls: list[str], query: str) -> str:
     content = [{"type": "text", "text": query}]
     for url in image_urls:
         content.append({"type": "image_url", "image_url": {"url": url}})
+    messages = [{"role": "user", "content": content}]
+    assert_multimodal_shape(messages)
 
-    response = await client.chat.completions.create(
+    # deepseek-harness is synchronous; run it off the event loop.
+    result = await asyncio.to_thread(
+        client.chat,
         model=DEEPSEEK_MODEL,
-        messages=[{"role": "user", "content": content}],
+        messages=messages,
         max_completion_tokens=DEEPSEEK_MAX_TOKENS,
     )
 
-    if not response.choices:
-        raise RuntimeError("No choices in DeepSeek response")
-    message = response.choices[0].message
-    if not message.content:
+    message = (result or {}).get("message") or {}
+    text = message.get("content")
+    if not text:
         raise RuntimeError("Empty content in DeepSeek response")
-    return message.content
+    return text
 
 
 async def vision_analyze(image_path: str, query: str = "Опиши, что изображено на этой картинке. Подробно, на русском.") -> str:

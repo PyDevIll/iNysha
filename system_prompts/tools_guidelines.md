@@ -6,23 +6,15 @@ This document describes all built‑in tools available to the MASTERMIND v2 agen
 
 ### File System Tools (`fs_*`)
 
-| Tool | Rating | Notes                                                                                                                                                           |
-|------|--------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `fs_read` | ★★★★★ | Primary file reader. Detects binary content, truncates large files. Parameters `start` and `lines` work reliably.                                               |
-| `fs_tail` | ★★★★★ | Reads last N lines of a file. Fast, reliable. No size limit — ideal for logs, recent activity, debug output.                                                   |
-| `fs_stat` | ★★★★★ | Quick metadata retrieval. No known issues.                                                                                                                      |
-| `fs_grep` | ★★★☆☆ | Case‑insensitive recursive text search. **Caveats:** silently skips files >1 MB; occasional false negatives. **Workaround:** target a specific file via `path`. |
-| `fs_find` | ★★★★☆ | Glob‑based file search. Reliable for locating files by name patterns.                                                                                           |
-| `fs_tree` | ★★★★☆ | Recursive directory listing with sizes and dates. `ascii_mode` prevents encoding issues. Maximum depth 5.                                                       |
-| `fs_mkdir` | ★★★★☆ | Creates directories recursively.                                                                                                                                |
-| `fs_touch` | ★★★☆☆ | Creates an empty file or updates modification time. Infrequently used.                                                                                          |
-| `fs_rm` | ★★★☆☆ | Deletes files or directories. **Caution:** no dry‑run mode; use with care.                                                                                      |
-| `fs_mv` | ★★★☆☆ | Moves or renames files/directories.                                                                                                                             |
-| `fs_cp` | ★★★☆☆ | Copies files (use `recursive=True` for directories).                                                                                                            |
-| `fs_cd` | ★★★☆☆ | Changes the agent's virtual working directory. Rarely needed when using absolute paths.                                                                         |
-| `fs_pwd` | ★★★★☆ | Prints the current virtual working directory. Simple and effective.                                                                                             |
-| `fs_sizes` | ★★★☆☆ | Lists largest files in a directory – useful for clean‑up.                                                                                                       |
-| `fs_append` | ★★★★☆ | Appends text to the end of a file. Simple and reliable. |
+| Tool | Rating | Notes |
+|------|--------|-------|
+| `fs_read` | ★★★★★ | Primary file reader. Detects binary content, truncates large files. Parameters `start` and `lines` work reliably. |
+| `fs_grep` | ★★★☆☆ | Case‑insensitive recursive text search. **Caveats:** skips files >1 MB by default; occasional false negatives. **Workaround:** target a specific file via `path`. |
+| `fs_tree` | ★★★★☆ | Recursive directory listing with sizes and dates. `ascii_mode` prevents encoding issues. Maximum depth 5. |
+| `fs_append` | ★★★★☆ | Appends text to the end of a file. Creates parent directories automatically. |
+| `fs_read_docx` | ★★★★☆ | Extracts text from `.docx` files (via `docxpy`). |
+
+> Tools for creating directories, touching/moving/copying/deleting files, stats, tails, glob search and sizes were removed — use `exec_shell` for those (e.g., `dir`, `move`, `copy`, `del`, `rmdir`, `more`), or `fs_tree`/`fs_grep`. `fs_append`/`fs_write_file` create parent directories automatically.
 
 ---
 
@@ -65,7 +57,7 @@ This document describes all built‑in tools available to the MASTERMIND v2 agen
 | `max_send_message` | ★★★★★ | **Send plain text or Markdown messages.** Takes `chat_id` (numeric string) and `text`. Use `format="markdown"` (default) for bold, italic, lists, etc.; use `format="plain"` for raw text (e.g., logs, code). The `chat_id` is always available in the user's message context (e.g., `Current chat_id: 12345`). |
 | `max_send_file` | ★★★★☆ | Uploads a local file by absolute path to a MAX chat. Requires `chat_id` and `absolute_path`. Optionally add a `caption`. |
 | `max_download_file` | ★★★☆☆ | Downloads a file from MAX using a `file_token`. **Known issue:** returns 404 for direct token downloads. **Workaround:** use Python script with CDN URL from attachment payload. |
-| `max_send_voice` | ★★★★★ | **Combines TTS and voice message.** Generates speech from `text` via Google Translate TTS (free, max 200 chars, default Russian) and sends it as a voice message to the given `chat_id`. **Important:** input text must be TTS‑ready – no special characters (e.g., `\`, `:`, `;`, `_`), no code, no URLs. |
+| `max_send_voice` | ★★★★★ | **Combines TTS and voice message.** Generates speech from `text` via Yandex TTS (max 200 chars, default Russian) and sends it as a voice message to the given `chat_id`. **Important:** input text must be TTS‑ready – no special characters (e.g., `\`, `:`, `;`, `_`), no code, no URLs. |
 
 ---
 
@@ -73,7 +65,7 @@ This document describes all built‑in tools available to the MASTERMIND v2 agen
 
 | Tool                | Rating | Notes |
 |---------------------|--------|-------|
-| `tts_generate`      | ★★★★★ | Generates MP3 audio from text using Google Translate TTS. **Completely free**, no API key required. Max 200 characters. Supports 50+ languages. Used internally by `max_send_voice`. |
+| `tts_generate`      | ★★★★★ | Generates MP3 audio from text using Yandex TTS (requires `YANDEX_SPEECH_API_KEY`). Max 200 characters. Used internally by `max_send_voice`. |
 | `yandex_transcribe` | ★★★★★ | **Transcribe audio to text** using Yandex SpeechKit STT Supports OGG/MP3/WAV/any format. **Two modes:** (1) `audio_path` — local file on disk; (2) `url` — public URL, downloads in memory, no disk write. Optional `lang` (default: ru-RU) and `topic` (default: general)
 | `tts_speak_aloud`   | ★★★★★ | Speaks synthesized speech from real-world speakers. 200 chars max. Russian only.
 
@@ -83,7 +75,7 @@ This document describes all built‑in tools available to the MASTERMIND v2 agen
 
 | Tool | Rating | Notes |
 |------|--------|-------|
-| `rest_api_call` | ★★★★★ | **Universal REST client.** Supports GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS. Features: query parameters, headers, JSON/form/multipart bodies, authentication (Basic/Bearer), cookies, SSL verification, timeout. ⚠️ **SOCKS5 proxy (`socks5://127.0.0.1:1080`) is NOT running** — do not use. Direct connection works for MAX API and Google TTS. |
+| `rest_api_call` | ★★★★★ | **Universal REST client.** Supports GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS. Features: query parameters, headers, JSON/form/multipart bodies, authentication (Basic/Bearer), cookies, SSL verification, timeout. ⚠️ **SOCKS5 proxy (`socks5://127.0.0.1:1080`) is NOT running** — do not use. Direct connection works for MAX API and Yandex TTS. |
 
 ---
 
@@ -106,19 +98,11 @@ This document describes all built‑in tools available to the MASTERMIND v2 agen
 
 ---
 
-### Aider (`aider_run`)
-
-| Tool | Rating | Notes |
-|------|--------|-------|
-| `aider_run` | ★★★★☆ | **AI coding assistant.** Pass `instruction` (what to change) + comma‑separated `files`. Default model: `deepseek/deepseek-v4-flash`. **Use case:** complex multi‑file refactoring, boilerplate generation, or when `fs_aedit`/`fs_edit_blocks` become tedious. **Workflow:** formulate precise instruction → list files → call `aider_run`. Always verify changes with `git_diff` afterward. |
-
----
-
 ### Vision (`vision_*`)
 
 | Tool | Rating | Notes |
 |------|--------|-------|
-| `vision_analyze` | ★★★★☆ | **Analyze a local image file** using DeepSeek (`deepseek-flash`). Takes `image_path` and optional `query`. Returns detailed description. Requires `DEEPSEEK_API_KEY` and `DEEPSEEK_API_ENDPOINT` env vars. |
+| `vision_analyze` | ★★★★☆ | **Analyze a local image file** using DeepSeek (`deepseek-flash`). Takes `image_path` and optional `query`. Returns detailed description. Requires `DEEPSEEK_API_KEY` (endpoint defaults to `https://api.deepseek.com`). |
 | `vision_analyze_url` | ★★★★☆ | **Analyze an image from URL** — same model, same parameters. Fetches the image remotely. |
 
 ---
@@ -146,7 +130,6 @@ This document describes all built‑in tools available to the MASTERMIND v2 agen
 **Searching:** for `fs_grep`, prefer targeting a specific file first; then use recursive search if needed. Remember the 1 MB size limit.
 **Git:** use `git_diff` to review changes.
 **New tools:** after adding any new tool module, immediately call `reload_tools` to make it available.
-**Aider workflow:** identify the need → formulate precise instruction → list target files → call `aider_run`. Always verify changes with `git_diff` afterward. Do not use Aider for single‑file trivial edits — `fs_aedit`/`fs_edit_blocks` are faster.
 **Audio / Transcription:** 
     `[MAX messenger]`:
         - Use `yandex_transcribe` for transcribing voice messages (OGG/MP3/WAV). Use `url` mode for CDN links (no disk write) or `audio_path` for local files.

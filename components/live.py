@@ -4,6 +4,7 @@ from lib.tts_rest_services import stt_transcriber, stt_start, stt_stop
 from components.tts_stt import speak_response
 from lib.reasoning_log import save_response
 from lib.emotions import strip_markers
+from lib.chat_window import add_bot_message
 from app import get_request_queue, get_agent
 
 from time import time
@@ -156,5 +157,7 @@ async def process_live_scene(scene_text):
     )
 
     if response_text:
+        clean = strip_markers(response_text)
+        add_bot_message(clean)
         await speak_response(response_text)
-        save_response(strip_markers(response_text))
+        save_response(clean)

@@ -10,6 +10,7 @@ Provides agent‑accessible tools for:
 from __future__ import annotations
 
 import json
+import re
 
 from pathlib import Path
 from typing import Any, Optional
@@ -18,6 +19,24 @@ from loguru import logger
 
 # Reuse TTS generation from tts_tools
 from .tts_tools import tts_generate
+
+# Emotion markers are an internal protocol for live/stream modes and the console
+# (/p command). They must NEVER reach the messenger — strip them on the way out.
+from lib.emotions import strip_markers
+
+_ORPHAN_EMOTION_RE = re.compile(r"\[/?emotion:[^\]]*\]", re.IGNORECASE)
+
+
+def _strip_emotion_markers(text: str) -> str:
+    """Remove emotion markers (and any orphans) from outbound messenger text."""
+    if not text:
+        return ""
+    cleaned = strip_markers(text)
+    cleaned = _ORPHAN_EMOTION_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    cleaned = re.sub(r" *\n *", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 # ----------------------------------------------------------------------
@@ -55,6 +74,7 @@ async def max_send_file(
         return {"ok": False, "error": "MAX bot not available"}
 
     logger.info(f"MAX tool: sending file {path} to chat_id={chat_id}")
+    caption = _strip_emotion_markers(caption)
     result = await bot.send_document(int(chat_id), str(path), caption=caption)
     return result
 
@@ -118,6 +138,12 @@ async def max_send_voice(
     Returns:
         dict: {"ok": True, "result": {...}} on success
     """
+    # Step 0: emotion markers are internal — never let them into TTS or chat
+    text = _strip_emotion_markers(text)
+    caption = _strip_emotion_markers(caption)
+    if not text:
+        return {"ok": False, "error": "text is required"}
+
     # Step 1: Generate TTS audio
     tts_result = await tts_generate(text=text, lang=lang)
     if not tts_result.get("ok"):
@@ -173,6 +199,11 @@ async def max_send_message(
     bot = _get_bot_from_registry()
     if bot is None:
         return {"ok": False, "error": "MAX bot not available"}
+
+    # Emotion markers are internal (live/stream/console only) — strip for messenger
+    text = _strip_emotion_markers(text)
+    if not text:
+        return {"ok": False, "error": "text is empty after stripping emotion markers"}
 
     # Prepare extra parameters
     extra = {}

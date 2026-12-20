@@ -20,11 +20,11 @@ C:\Users\delph\PycharmProjects\iNysha\
 | * | `system_prompts/tools_guidelines.md` | Available Tools block: tool schemas injected dynamically by the registry |
 | * | `system_prompts/extended.md`         | **THIS FILE** — CAPABILITIES, RULES, ARCHITECTURE, tool addition procedure |
 | * | `builtin_tools/__init__.py`          | `register_all(registry)`: calls `register_all()` on each tool module |
-| * | `builtin_tools/fs_tools.py`          | File system tools: tree, read, stat, grep, find, mkdir, touch, rm, mv, cp, cd, pwd, sizes |
-| * | `builtin_tools/edit_tools.py`        | Advanced file editing: fs_aedit, fs_edit_blocks, fs_apply_patch, fs_write_file, fs_edit, fs_append |
+| * | `builtin_tools/fs_tools.py`          | File system tools: tree, read, grep, append, read_docx (mkdir/move/copy/rm/stat/tail/find via `exec_shell`) |
+| * | `builtin_tools/edit_tools.py`        | Advanced file editing: fs_aedit, fs_edit_blocks, fs_apply_patch, fs_write_file, fs_edit |
 | * | `builtin_tools/git_tools.py`         | Git operations: status, log, diff |
 | * | `builtin_tools/tavily_tools.py`      | Tavily search + browse (deeper extraction) |
-| * | `builtin_tools/tts_tools.py`         | Google TTS (tts_generate) + Yandex SpeechKit STT (yandex_transcribe) |
+| * | `builtin_tools/tts_tools.py`         | Yandex TTS (tts_generate) + Yandex SpeechKit STT (yandex_transcribe) |
 | * | `builtin_tools/meta_tools.py`        | Self‑management: reload_tools (hot‑reloads all tool modules + re‑registers), ping |
 | * | `builtin_tools/additional_tools.py`  | exec_python, exec_shell, schedule_task, list_scheduled_tasks, cancel_scheduled_task |
 | * | `builtin_tools/max_tools.py`         | MAX Messenger tools: max_send_file, max_download_file, max_send_voice, max_send_message, max_get_messages |
@@ -94,7 +94,7 @@ def register_all(registry):
 Add your module to the import line and call its `register_all`:
 ```python
 def register_all(registry):
-    from . import fs_tools, search_tools, git_tools, tavily_tools, meta_tools, edit_tools, telegram_tools, groq_whisper_tools, tts_tools, my_new_tools
+    from . import fs_tools, git_tools, tavily_tools, meta_tools, edit_tools, max_tools, tts_tools, additional_tools, rest_api_tool, vision_tools, my_new_tools
     fs_tools.register_all(registry)
     ...
     my_new_tools.register_all(registry)
@@ -139,7 +139,7 @@ ToolRegistry.list_tools()        # Returns dict of {name: description}
 - **Tools**: Hot-reload tool system via `reload_tools`. New tools loaded without restart.
 - **Memory**: Context compression (4-layer: scratchpad→sliding→masked→compressed), crash recovery, emergency saves every 5 messages.
 - **MAX messenger**: Responds to each chat that has updates. Reasoning output to separate chat. File transfer via `max_send_file` (FS→messenger) and `max_download_file` (Messenger→FS). Incoming documents/photos auto-download to `data/downloads/`.
-- **Voice**: Yandex STT transcription (russian), Google TTS voice generation, MAX messenger voice message send/receive.
+- **Voice**: Yandex STT transcription (russian), Yandex TTS voice generation, MAX messenger voice message send/receive.
 - **Git**: Observation of local repository — status, log, diff.
 
 ## **RULES**

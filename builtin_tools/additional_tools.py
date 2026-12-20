@@ -30,6 +30,50 @@ import subprocess
 # Maximum command-line length for CreateProcess on Windows
 _MAX_CMD_LEN = 32767
 
+
+async def _kill_process_tree(proc) -> None:
+    """Kill a subprocess and all its children, with bounded waits.
+
+    On Windows ``proc.kill()`` only terminates cmd.exe; grandchildren may keep
+    the stdout/stderr pipes open and make ``proc.wait()`` hang forever.
+    """
+    if proc is None:
+        return
+    if proc.returncode is None:
+        try:
+            if sys.platform == "win32":
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill", "/F", "/T", "/PID", str(proc.pid),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                try:
+                    await asyncio.wait_for(killer.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    try:
+                        killer.kill()
+                    except Exception:
+                        pass
+            else:
+                proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=3.0)
+    except Exception:
+        pass
+    for pipe in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+        try:
+            if pipe is not None:
+                pipe.close()
+        except Exception:
+            pass
+
 async def exec_python(parameter: str, timeout: int = 90) -> str:
     """⚠️ WARNING: Full system access. Use ONLY on explicit user request.
 
@@ -78,6 +122,7 @@ async def exec_python(parameter: str, timeout: int = 90) -> str:
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
             *args,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=os.getcwd(),
@@ -96,24 +141,19 @@ async def exec_python(parameter: str, timeout: int = 90) -> str:
         }, ensure_ascii=False)
 
     except asyncio.TimeoutError:
-        if proc:
-            # Gracefully terminate, then kill if necessary
-            proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
+        await _kill_process_tree(proc)
         return json.dumps({
             "stdout": "",
             "stderr": f"Timeout ({timeout}s) exceeded",
             "returncode": -1,
         }, ensure_ascii=False)
 
+    except asyncio.CancelledError:
+        await _kill_process_tree(proc)
+        raise
+
     except Exception as e:
-        if proc:
-            proc.kill()
-            await proc.wait()
+        await _kill_process_tree(proc)
         return json.dumps({
             "stdout": "",
             "stderr": f"Execution error: {e}",
@@ -122,20 +162,29 @@ async def exec_python(parameter: str, timeout: int = 90) -> str:
 
 
 async def exec_shell(command: str, timeout: int = 90) -> str:
-    """Execute arbitrary shell command on Windows 10 using cmd.exe /c.
+    """Execute a shell command via cmd.exe (Windows).
 
-    - Forces UTF-8 output via `chcp 65001`.
-    - Returns JSON: stdout, stderr, returncode.
-    - Timeout kills the process.
+    - UTF-8 output via ``chcp 65001`` (plus PYTHONUTF8 for Python children).
+    - The app's own interpreter directory is prepended to PATH so ``python``
+      resolves to the venv Python instead of a hanging Windows Store stub.
+    - stdin is DEVNULL; on timeout/cancel the whole process tree is killed
+      (taskkill /T) so grandchildren cannot hold pipes open and hang cleanup.
     - ⚠️ WARNING: Full system access. Use ONLY on explicit user request.
 
     Args:
         command: Shell command string (e.g., "dir /b", "ipconfig", "echo hello")
-        timeout: Execution timeout in seconds (default: 90, было 30)
+        timeout: Execution timeout in seconds (default: 90)
 
     Returns:
         JSON string with stdout, stderr, returncode
     """
+    if not command or not command.strip():
+        return json.dumps({
+            "stdout": "",
+            "stderr": "Empty command",
+            "returncode": -1,
+        }, ensure_ascii=False)
+
     # 1. Prevent overly long commands
     if len(command) > 8190:
         return json.dumps({
@@ -144,16 +193,25 @@ async def exec_shell(command: str, timeout: int = 90) -> str:
             "returncode": -1,
         }, ensure_ascii=False)
 
-    # 2. Force UTF-8 output
+    # 2. Force UTF-8 output and make the venv python resolvable as `python`
     cmd = f"chcp 65001 >nul & {command}"
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    py_dir = os.path.dirname(sys.executable)
+    env["PATH"] = py_dir + os.pathsep + env.get("PATH", "")
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
     proc = None
     try:
         proc = await asyncio.create_subprocess_shell(
             cmd,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=os.getcwd(),
+            env=env,
+            creationflags=creationflags,
         )
         stdout, stderr = await asyncio.wait_for(
             proc.communicate(), timeout=timeout
@@ -165,19 +223,19 @@ async def exec_shell(command: str, timeout: int = 90) -> str:
         }, ensure_ascii=False)
 
     except asyncio.TimeoutError:
-        if proc:
-            proc.kill()
-            await proc.wait()  # allow process to exit
+        await _kill_process_tree(proc)
         return json.dumps({
             "stdout": "",
             "stderr": f"Timeout ({timeout}s) exceeded",
             "returncode": -1,
         }, ensure_ascii=False)
 
+    except asyncio.CancelledError:
+        await _kill_process_tree(proc)
+        raise
+
     except Exception as e:
-        if proc:
-            proc.kill()
-            await proc.wait()
+        await _kill_process_tree(proc)
         return json.dumps({
             "stdout": "",
             "stderr": f"Execution error: {e}",
@@ -187,15 +245,12 @@ async def exec_shell(command: str, timeout: int = 90) -> str:
 
 def _decode_output(data: bytes) -> str:
     """Decode bytes with fallback encodings."""
-    try:
-        return data.decode('utf-8')
-    except UnicodeDecodeError:
+    for enc in ("utf-8", "cp866", "cp1251"):
         try:
-            # OEM code page (e.g., CP437)
-            return data.decode(sys.stdout.encoding or 'cp437')
+            return data.decode(enc)
         except UnicodeDecodeError:
-            # Never fails
-            return data.decode('latin-1', errors='replace')
+            continue
+    return data.decode("utf-8", errors="replace")
 
 
 async def schedule_task(prompt: str, delay_minutes: int = 10) -> str:

@@ -3,6 +3,8 @@
 Provides: reload_tools — hot-reload all builtin tool modules without restart.
 """
 
+import json
+
 from loguru import logger
 from tool_registry import get_registry
 
@@ -31,6 +33,52 @@ async def ping() -> str:
     }, ensure_ascii=False)
 
 
+async def voice_output(enable: bool = True) -> str:
+    """Runtime switch for spoken (TTS) playback of agent replies.
+
+    enable=False mutes voice output (replies stay text-only: console / messenger)
+    and also stops the mic dialogue mode if it is currently active.
+    enable=True turns voice playback back on.
+    """
+    import sys
+    import components.tts_stt as tts_stt
+
+    if not hasattr(tts_stt, "_orig_speak_response"):
+        tts_stt._orig_speak_response = tts_stt.speak_response
+    original = tts_stt._orig_speak_response
+
+    # 1) set the module flag (honoured by the reloaded version of speak_response)
+    tts_stt.voice_output_enabled = bool(enable)
+
+    # 2) stop the mic dialogue mode when muting
+    mic_mode = tts_stt.tts_stt_enabled
+    if not enable and mic_mode:
+        mic_mode = await tts_stt.tts_stt_toggle(False)
+
+    # 3) rewire every module that imported speak_response by name
+    async def _silent(text: str) -> None:
+        return None
+
+    target = original if enable else _silent
+    rewired = []
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or mod_name == "components.tts_stt":
+            continue
+        if getattr(mod, "speak_response", None) is original:
+            setattr(mod, "speak_response", target)
+            rewired.append(mod_name)
+
+    logger.info(
+        f"voice_output(enable={enable}): voice_output_enabled={tts_stt.voice_output_enabled}, "
+        f"mic_dialogue={mic_mode}, rewired={rewired}"
+    )
+    return json.dumps({
+        "voice_output_enabled": tts_stt.voice_output_enabled,
+        "mic_dialogue_enabled": mic_mode,
+        "rewired_modules": rewired,
+    }, ensure_ascii=False)
+
+
 TOOL_DEFINITIONS = [
     ("ping", ping, "Simple ping/pong health check. Returns pong with current timestamp.", {
         "type": "object",
@@ -40,6 +88,13 @@ TOOL_DEFINITIONS = [
     ("reload_tools", reload_tools, "Hot-reload all builtin tool modules without restarting", {
         "type": "object",
         "properties": {},
+        "required": [],
+    }),
+    ("voice_output", voice_output, "Turn spoken TTS playback of agent replies on or off at runtime (False also stops mic dialogue mode)", {
+        "type": "object",
+        "properties": {
+            "enable": {"type": "boolean", "description": "True = voice replies on, False = mute voice output (console text only)"},
+        },
         "required": [],
     }),
 ]

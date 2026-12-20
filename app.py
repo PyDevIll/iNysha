@@ -80,7 +80,12 @@ async def get_command():
 
         if command == "/p":     # prompt
             if parameters:
-                await request_queue.put({"type": "user", "prompt": f"[Command prompt]: {parameters}"})
+                from lib.stop_words import is_stop_command
+                if is_stop_command(parameters):
+                    from components.stop_control import handle_stop_command
+                    await handle_stop_command()
+                else:
+                    await request_queue.put({"type": "user", "prompt": f"[Command prompt]: {parameters}"})
 
         if command == "/l":     # live
             _on_off = await tts_stt_toggle(False)
@@ -91,7 +96,7 @@ async def get_command():
 
 # --------- APP ENTRY POINT -----------
 async def start_app():
-    from components.max import run_http_server, max_deferred_reply
+    from components.max import run_http_server, max_deferred_reply, max_poll_updates
 
     # Configure logging
     logger.remove()
@@ -112,6 +117,16 @@ async def start_app():
     # Global queue for incoming requests (user messages + scheduled tasks)
     global request_queue
     request_queue = asyncio.Queue()
+
+    # Open the chat window (input field + scrolling history)
+    from lib.chat_window import init_chat_window
+    from components.stop_control import handle_stop_command
+    loop = asyncio.get_running_loop()
+    init_chat_window(
+        request_queue,
+        loop,
+        stop_handler=lambda: loop.create_task(handle_stop_command()),
+    )
 
 
     # Initialize tool registry with builtin tools
@@ -151,12 +166,20 @@ async def start_app():
 
     # Start all components concurrently
     logger.info("Starting worker, scheduler checker and http listening...")
-    worker_task = asyncio.create_task(worker())
-    # checker_task = asyncio.create_task(scheduler_checker())
-    deferred_reply_task = asyncio.create_task(max_deferred_reply())
-    http_task = asyncio.create_task(run_http_server())
-    command_task = asyncio.create_task(get_command())
+    tasks = [
+        asyncio.create_task(worker()),
+        # asyncio.create_task(scheduler_checker()),
+        asyncio.create_task(max_deferred_reply()),
+        asyncio.create_task(run_http_server()),
+        asyncio.create_task(get_command()),
+    ]
 
+    # MAX chat polling fallback (needed only if webhook delivery is dead).
+    # OFF while data/max_poll_disabled.flag exists — delete the flag to turn it back on.
+    if (DATA_DIR / "max_poll_disabled.flag").exists():
+        logger.info("MAX chat polling: DISABLED (data/max_poll_disabled.flag present)")
+    else:
+        tasks.append(asyncio.create_task(max_poll_updates()))
 
     logger.info("All components started. Awaiting tasks...")
-    await asyncio.gather(worker_task, deferred_reply_task, http_task, command_task)
+    await asyncio.gather(*tasks)

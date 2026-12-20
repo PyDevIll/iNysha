@@ -1,4 +1,4 @@
-"""Google Translate TTS + Yandex Transcribe tools for MASTERMIND v2.
+"""Yandex TTS + Yandex Transcribe tools for MASTERMIND v2.
 
 
 Provides:
@@ -313,7 +313,7 @@ def register_all(registry) -> None:
     registry.register_function(
         func=tts_generate,
         name="tts_generate",
-        description="Generate speech audio (MP3) from text using Google Translate TTS. FREE, no API key needed. Max 200 chars. Supports ru, en, ja, and 50+ languages.",
+        description="Generate speech audio (MP3) from text using Yandex TTS (requires YANDEX_SPEECH_API_KEY). Max 200 chars. Supports ru, en, and other languages.",
         parameters={
             "type": "object",
             "properties": {

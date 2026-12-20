@@ -1,4 +1,6 @@
 import os
+import json
+from collections import deque
 from loguru import logger
 import asyncio
 from fastapi import FastAPI, Request, BackgroundTasks
@@ -8,6 +10,7 @@ from tool_registry import get_registry
 from app import get_agent, get_request_queue, DOWNLOADS_DIR
 from lib.reasoning_log import save_reasoning, save_response
 from lib.emotions import strip_markers
+from lib.chat_window import add_bot_message
 from time import time
 
 
@@ -15,6 +18,9 @@ fast_api_app = FastAPI()
 trusted_user_ids = [115302544, 5156907]
 trusted_chat_ids = [398802384, 367837204]
 DEFERRED_REPLY_TIME = 6    # seconds
+# Tools that push a message into a chat on their own; if any of them ran during
+# the agent's turn, the final answer must NOT be sent again as a separate reply.
+CHAT_SEND_TOOLS = {"max_send_message", "max_send_voice", "max_send_file"}
 
 @fast_api_app.post("/max-webhook")
 async def max_webhook(request: Request, background_tasks: BackgroundTasks):
@@ -88,7 +94,9 @@ async def max_deferred_reply():
 
             if response:
                 clean = strip_markers(response)
-                await bot.send_reply(chat_id, clean)
+                add_bot_message(clean)
+                if not (agent.executed_tools & CHAT_SEND_TOOLS):
+                    await bot.send_reply(chat_id, clean)
                 save_response(clean)
 
         # ----- Multiple chat reply -----
@@ -117,7 +125,9 @@ async def max_deferred_reply():
             )
 
             if response:
-                save_response(strip_markers(response))
+                clean = strip_markers(response)
+                add_bot_message(clean)
+                save_response(clean)
                 # await bot.send_reasoning(response)  # disabled: response report is saved to data/log/
 
 
@@ -125,6 +135,15 @@ async def max_deferred_reply():
 
 async def process_max_message(update: dict) -> None:
     import json
+
+    # ---- 0. Dedupe: one message may arrive twice (webhook + polling fallback) ----
+    _mid = (update.get('message') or {}).get('body', {}).get('mid')
+    if _mid and _mid in _seen_mids:
+        logger.info(f"MAX update {_mid} already handled, skipping duplicate")
+        return
+    if _mid:
+        _seen_mids.append(_mid)
+
     logger.info(f"Received MAX update: {json.dumps(update, indent=2, ensure_ascii=False)}")
 
     # ---- 1. Извлечение chat_id ----
@@ -236,3 +255,100 @@ async def process_max_message(update: dict) -> None:
 
     # Enqueue update for deferred reply
     enqueue_max_chat_update(chat_id, enhanced_request)
+
+
+# ---------- Polling fallback (used when webhook delivery is unavailable) ----------
+
+POLL_INTERVAL = 5                                    # seconds between chat polls
+POLL_STATE_FILE = DOWNLOADS_DIR.parent / "max_poll_state.json"
+POLL_DISABLED_FLAG = DOWNLOADS_DIR.parent / "max_poll_disabled.flag"  # exists -> no polls
+POLL_STATE = {"chats": {}}                           # {"<chat_id>": <last_seen_timestamp_ms>}
+_seen_mids = deque(maxlen=500)                       # recently handled message ids
+
+
+def _load_poll_state() -> None:
+    try:
+        if POLL_STATE_FILE.exists():
+            data = json.loads(POLL_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data.get("chats"), dict):
+                POLL_STATE["chats"] = {str(k): int(v) for k, v in data["chats"].items()}
+    except Exception as e:
+        logger.warning(f"MAX poll state load failed: {e}")
+
+
+def _save_poll_state() -> None:
+    try:
+        POLL_STATE_FILE.write_text(
+            json.dumps(POLL_STATE, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception as e:
+        logger.warning(f"MAX poll state save failed: {e}")
+
+
+async def max_poll_updates():
+    """
+    Delivery fallback: periodically read trusted chats via Bot API and feed unseen
+    messages into the very same queue/pipeline the webhook uses.
+
+    First run per chat only records a baseline timestamp (history is never replayed).
+    Bot's own messages are ignored; already-handled mids are skipped (see _seen_mids).
+    """
+    request_queue = get_request_queue()
+    _load_poll_state()
+    chats = POLL_STATE["chats"]
+    poll_chat_ids = set(str(c) for c in trusted_chat_ids) | set(chats.keys())
+    logger.info(f"MAX polling started (every {POLL_INTERVAL}s), chats: {sorted(poll_chat_ids)}")
+
+    while True:
+        try:
+            if POLL_DISABLED_FLAG.exists():
+                # runtime kill-switch: idle quietly, do not touch the Bot API
+                await asyncio.sleep(POLL_INTERVAL)
+                continue
+            poll_chat_ids |= set(chats.keys())
+            if request_queue is not None:
+                for chat_id in sorted(poll_chat_ids):
+                    try:
+                        messages = await bot.get_messages(int(chat_id), count=20)
+                    except Exception as e:
+                        logger.warning(f"MAX poll: chat {chat_id} request failed: {e}")
+                        continue
+
+                    messages = sorted(messages, key=lambda m: m.get("timestamp", 0))
+                    last_ts = chats.get(chat_id)
+
+                    # first sighting of this chat -> remember where we are, do not replay
+                    if last_ts is None:
+                        chats[chat_id] = messages[-1].get("timestamp", 0) if messages else 0
+                        logger.info(f"MAX poll: baseline for chat {chat_id} = {chats[chat_id]}")
+                        continue
+
+                    for msg in messages:
+                        ts = msg.get("timestamp", 0)
+                        if ts <= last_ts:
+                            continue
+                        sender = msg.get("sender") or {}
+                        if sender.get("is_bot"):
+                            continue
+                        mid = (msg.get("body") or {}).get("mid")
+                        if mid and mid in _seen_mids:
+                            chats[chat_id] = max(last_ts, ts)
+                            continue
+
+                        logger.info(f"MAX poll: new message in chat {chat_id} (ts={ts})")
+                        await request_queue.put({
+                            "type": "max",
+                            "update": {
+                                "update_type": "message_created",
+                                "chat_id": int(chat_id),
+                                "message": msg,
+                            },
+                        })
+                        if mid:
+                            _seen_mids.append(mid)
+                        chats[chat_id] = max(last_ts, ts)
+
+            _save_poll_state()
+        except Exception as e:
+            logger.error(f"MAX polling error: {e}")
+        await asyncio.sleep(POLL_INTERVAL)

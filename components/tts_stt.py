@@ -4,11 +4,12 @@ import re
 
 from app import get_request_queue, get_agent
 from lib.tts_rest_services import (
-    tts_speak, stt_transcriber, stt_start, stt_stop,
+    synthesize_tts, play_audio, stt_transcriber, stt_start, stt_stop,
 )
 from lib.reasoning_log import save_response
 from lib.emotions import parse_emotions, strip_markers
-from lib.display import show_emotion
+from lib.display import play_emotion
+from lib.chat_window import add_user_message, add_bot_message
 
 # |---------- TTS - STT Dialogue code -----------|
 # |                                              |
@@ -78,15 +79,27 @@ MAX_TTS_CHARS = 3000
 _tts_queue: asyncio.Queue = asyncio.Queue()
 _tts_player_task = None
 
+# Runtime switch: when False, agent replies are NOT voiced aloud (text/console only).
+voice_output_enabled = True
+
 
 async def _tts_player_loop() -> None:
     while True:
-        emotion, text = await _tts_queue.get()
+        emotion, text, synth_task = await _tts_queue.get()
         try:
-            show_emotion(emotion)
-            await tts_speak(text)
+            # Show the emotion clip first (if any); voice the text only after it ends.
+            if emotion:
+                video_done = play_emotion(emotion)
+                if video_done is not None:
+                    await asyncio.to_thread(video_done.wait, 30)
+            audio_data = await synth_task
+            print("Speaking!")
+            await play_audio(audio_data)
+            print("Speaking done")
         except Exception as e:
             print(f"TTS playback error: {e}")
+            if not synth_task.done():
+                synth_task.cancel()
         finally:
             _tts_queue.task_done()
 
@@ -103,7 +116,7 @@ async def speak_response(text: str) -> None:
     The response is split by emotion markers; each fragment is spoken in order
     and its emotion is shown in the display window. The voice stays unchanged.
     """
-    if not text:
+    if not text or not voice_output_enabled:
         return
     fragments = parse_emotions(text)
     if not fragments:
@@ -115,7 +128,23 @@ async def speak_response(text: str) -> None:
             continue
         if len(sanitized) > MAX_TTS_CHARS:
             sanitized = sanitized[:MAX_TTS_CHARS] + "..."
-        await _tts_queue.put((emotion, sanitized))
+        # Start TTS generation right now (in parallel with the emotion clip).
+        synth_task = asyncio.create_task(synthesize_tts(sanitized))
+        await _tts_queue.put((emotion, sanitized, synth_task))
+
+
+async def speak_plain(text: str) -> None:
+    """Queue plain speech without an emotion clip (short service reports)."""
+    if not text or not voice_output_enabled:
+        return
+    sanitized = _sanitize_for_tts(text)
+    if not sanitized:
+        return
+    if len(sanitized) > MAX_TTS_CHARS:
+        sanitized = sanitized[:MAX_TTS_CHARS] + "..."
+    _ensure_tts_player()
+    synth_task = asyncio.create_task(synthesize_tts(sanitized))
+    await _tts_queue.put((None, sanitized, synth_task))
 
 
 async def process_voice_input(text):
@@ -128,8 +157,14 @@ async def process_voice_input(text):
         # reasoning_callback=reasoning_callback,
     )
 
+    clean = strip_markers(response_text)
+    display_text = text
+    if display_text.startswith("[Local mic]: "):
+        display_text = display_text[len("[Local mic]: "):]
+    add_user_message(display_text)
+    add_bot_message(clean)
     await speak_response(response_text)
-    save_response(strip_markers(response_text))
+    save_response(clean)
 
 # |                                                |
 # |---------- / TTS - STT Dialogue code -----------|

@@ -87,24 +87,34 @@ def play_pydub(chunk, rate):
         print("Playing done")
 
 
-async def tts_speak(text):
-    print("TTS started!")
-
-    print("Озвучиваемый текст:", text)
-    audio_data = b''
+async def synthesize_tts(text: str) -> bytes:
+    """Synthesize text to raw 16-bit mono PCM bytes (no playback)."""
+    audio_data = b""
     async for audio_chunk in _tts_synthesizer(text):
         audio_data += audio_chunk
-    print("TTS ended")
-    print('Speaking!')
+    return audio_data
+
+
+async def play_audio(audio_data: bytes) -> None:
+    """Play raw PCM bytes through the local audio device."""
     try:
         await asyncio.to_thread(play_pydub, audio_data, TTS_RATE)
     except asyncio.CancelledError:
         print("TTS Speaker: cancelled")
-    except (OSError, IOError) as e:
+    except (OSError, IOError):
         print("TTS Speaker: stream closed, stopping")
     except Exception as e:
         print(f"TTS Speaker: unexpected error: {e}")
 
+
+async def tts_speak(text):
+    print("TTS started!")
+
+    print("Озвучиваемый текст:", text)
+    audio_data = await synthesize_tts(text)
+    print("TTS ended")
+    print('Speaking!')
+    await play_audio(audio_data)
     print('Speaking done')
 
 
