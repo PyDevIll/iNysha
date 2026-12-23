@@ -397,7 +397,7 @@ class Agent:
         Returns final response text.
         reasoning_callback: async callable(thought_text) for live reasoning output.
         """
-        max_iterations = 15
+        max_iterations = 50
         iteration = 0
         enable_reasoning = bool(reasoning_callback)
 

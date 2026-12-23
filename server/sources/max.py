@@ -274,6 +274,20 @@ def _extract(update: dict[str, Any]) -> dict[str, Any]:
     # Комментарий канала: recipient.post_id — это mid поста, а не комментария.
     # Именно он нужен для POST /messages/{post_id}/comments.
     post_id = recipient.get("post_id") or update.get("post_id")
+    update_type = update.get("update_type") or "unknown"
+    chat_type = recipient.get("chat_type")
+    # Пост канала приходит как message_created в channel без post_id. Чтобы
+    # ответ ушёл комментарием под этим постом, а не новым постом в канале,
+    # целевым post_id становится mid самого поста.
+    is_channel_post = False
+    if (
+        not post_id
+        and update_type == "message_created"
+        and chat_type == "channel"
+        and body.get("mid")
+    ):
+        post_id = body.get("mid")
+        is_channel_post = True
     message_id = body.get("mid") or message.get("mid") or update.get("message_id")
 
     sender = message.get("sender") or {}
@@ -284,12 +298,13 @@ def _extract(update: dict[str, Any]) -> dict[str, Any]:
         "chat_id": chat_id,
         "post_id": str(post_id) if post_id not in (None, "") else None,
         "message_id": str(message_id) if message_id not in (None, "") else None,
-        "chat_type": recipient.get("chat_type"),
+        "chat_type": chat_type,
+        "is_channel_post": is_channel_post,
         "text": body.get("text") or "",
         "attachments": body.get("attachments") or [],
         "user_id": user_id,
         "sender_name": sender_name,
-        "update_type": update.get("update_type") or "unknown",
+        "update_type": update_type,
     }
 
 
@@ -669,9 +684,16 @@ async def _defer_without_attachments(update: dict[str, Any]) -> None:
     trusted = config.is_trusted(
         str(chat_id), str(user_id) if user_id else None
     )
-    header = f"[MAX messenger | chat_id={chat_id}"
+    header = (
+        f"[MAX messenger | chat_id={chat_id}"
+        f" | update_type={data.get('update_type')}"
+        f" | chat_type={data.get('chat_type') or 'unknown'}"
+    )
     if data.get("post_id"):
-        header += f" | post_id={data['post_id']} | channel_comment=true"
+        if data.get("is_channel_post"):
+            header += f" | post_id={data['post_id']} | channel_post=true"
+        else:
+            header += f" | post_id={data['post_id']} | channel_comment=true"
     header += (
         f" | user_id={data.get('user_id')} "
         f"| sender={data.get('sender_name')} | attachments=none "
@@ -833,9 +855,22 @@ async def _prepare_message(
     user_id = data["user_id"]
     trusted = config.is_trusted(chat_id, str(user_id) if user_id else None)
 
+    logger.info(
+        f"MAX update: update_type={data['update_type']} "
+        f"chat_type={data.get('chat_type') or 'unknown'} "
+        f"chat_id={chat_id} post_id={data.get('post_id')} "
+        f"channel_post={'true' if data.get('is_channel_post') else 'false'}"
+    )
+
     discussion_post: str | None = None
     post_id = data.get("post_id")
-    if post_id and _last_enriched_post.get(chat_id) != post_id:
+    # Для поста канала post_id — это он сам; блок [Post under discussion]
+    # нужен только комментариям и не должен тратить _last_enriched_post.
+    if (
+        post_id
+        and not data.get("is_channel_post")
+        and _last_enriched_post.get(chat_id) != post_id
+    ):
         post_message = await _get_discussion_post(post_id)
         if post_message is not None:
             discussion_post = _format_discussion_post(post_id, post_message)
@@ -1008,9 +1043,16 @@ async def _prepare_message(
             + json.dumps(update, ensure_ascii=False, indent=2)
         )
 
-    header = f"[MAX messenger | chat_id={chat_id}"
+    header = (
+        f"[MAX messenger | chat_id={chat_id}"
+        f" | update_type={data['update_type']}"
+        f" | chat_type={data.get('chat_type') or 'unknown'}"
+    )
     if data.get("post_id"):
-        header += f" | post_id={data['post_id']} | channel_comment=true"
+        if data.get("is_channel_post"):
+            header += f" | post_id={data['post_id']} | channel_post=true"
+        else:
+            header += f" | post_id={data['post_id']} | channel_comment=true"
     if user_id:
         header += f" | user_id={user_id}"
     if data["sender_name"]:
