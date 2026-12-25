@@ -35,11 +35,13 @@ class _ChatWindow:
         self._loop = None
         self._request_queue = None
         self._stop_handler = None
+        self._command_handler = None
 
-    def configure(self, request_queue=None, loop=None, stop_handler=None) -> None:
+    def configure(self, request_queue=None, loop=None, stop_handler=None, command_handler=None) -> None:
         self._request_queue = request_queue
         self._loop = loop
         self._stop_handler = stop_handler
+        self._command_handler = command_handler
 
     def ensure(self) -> None:
         with self._lock:
@@ -65,6 +67,15 @@ class _ChatWindow:
                     logger.error(f"Chat window: failed to trigger stop handler: {e}")
             else:
                 logger.warning("Chat window: stop handler is not configured")
+            return
+        if text.startswith("/"):
+            if self._loop is not None and self._command_handler is not None:
+                try:
+                    self._loop.call_soon_threadsafe(self._command_handler, text)
+                except Exception as e:
+                    logger.error(f"Chat window: failed to trigger command handler: {e}")
+            else:
+                logger.warning("Chat window: command handler is not configured")
             return
         if self._request_queue is not None and self._loop is not None:
             payload = {"type": "user", "prompt": text}
@@ -204,9 +215,9 @@ class _ChatWindow:
 _window = _ChatWindow()
 
 
-def init_chat_window(request_queue=None, loop=None, stop_handler=None) -> None:
-    """Configure the input bridge/stop handler and open the chat window."""
-    _window.configure(request_queue, loop, stop_handler)
+def init_chat_window(request_queue=None, loop=None, stop_handler=None, command_handler=None) -> None:
+    """Configure the input bridge/command handlers and open the chat window."""
+    _window.configure(request_queue, loop, stop_handler, command_handler)
     _window.ensure()
 
 

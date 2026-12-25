@@ -3,7 +3,7 @@
 The system prompt asks the agent to wrap each emotional fragment of its final
 reply in markers:
 
-    [emotion:радость]Привет![/emotion][emotion:злость]А вот и нет![/emotion]
+    [emotion:смех]Привет![/emotion][emotion:сердитость]А вот и нет![/emotion]
 
 `parse_emotions()` returns the fragments with their emotion labels (1..N).
 `strip_markers()` returns the same text without markers, for the messenger and

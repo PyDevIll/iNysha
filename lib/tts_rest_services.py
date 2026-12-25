@@ -1,6 +1,11 @@
 import httpx
 import os
+import sys
+import array
+import wave
 import asyncio
+import ctypes
+from pathlib import Path
 from time import time
 
 import atexit
@@ -16,11 +21,85 @@ stt_last_request_time = time()
 stt_audio_stream = None
 stt_listen_task = None
 
+# Push-to-talk (PTT): microphone records only while the V key is held.
+PTT_KEY_VK = 0x56       # virtual-key code for 'V'
+PTT_POLL_INTERVAL = 0.03
+PTT_MIN_FRAMES = 3      # ~0.18 sec minimum utterance
+PTT_MAX_FRAMES = 500    # ~30 sec cap; send early if held longer
+push_to_talk_enabled = False
+ptt_key_down = False
+stt_flush_requested = False
+ptt_watcher_task = None
+
+
+def _is_v_key_down() -> bool:
+    """Return True while the V key is held (Windows global key state)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(PTT_KEY_VK) & 0x8000)
+    except Exception:
+        return False
+
+
+async def _ptt_watcher():
+    """Track V key press/release and force STT flush on release."""
+    global ptt_key_down, stt_flush_requested
+    was_down = _is_v_key_down()
+    try:
+        while True:
+            down = _is_v_key_down()
+            if down and not was_down:
+                ptt_key_down = True
+                stt_flush_requested = False
+                print("[PTT]: V pressed — recording...")
+            elif not down and was_down:
+                ptt_key_down = False
+                stt_flush_requested = True
+                print("[PTT]: V released — sending to STT")
+            was_down = down
+            await asyncio.sleep(PTT_POLL_INTERVAL)
+    except asyncio.CancelledError:
+        print("PTT watcher cancelled")
+        raise
+
+def _audio_stats(pcm: bytes) -> tuple[int, int]:
+    """Return (RMS, peak) of 16-bit mono PCM samples."""
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) // 2 * 2])
+    if not samples:
+        return 0, 0
+    peak = max(max(samples), -min(samples))
+    rms = int((sum(s * s for s in samples) / len(samples)) ** 0.5)
+    return rms, peak
+
+
+def _save_stt_debug_wav(pcm: bytes) -> None:
+    """Save the last recorded utterance to data/log/last_ptt.wav for diagnostics."""
+    try:
+        out_dir = Path(__file__).resolve().parent.parent / "data" / "log"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(out_dir / "last_ptt.wav"), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(STT_RATE)
+            w.writeframes(pcm)
+    except Exception as e:
+        print(f"[STT]: Failed to save debug wav: {e}")
+
+
 def stt_collect_for_transcribing(audio_bytes):
     global stt_last_request_time
     stt_last_request_time = time()
-    stt_audio_queue.append(b''.join(audio_bytes))
-    print("Audio for STT appended to queue.", "Size = ", len(stt_audio_queue))
+    pcm = b''.join(audio_bytes)
+    stt_audio_queue.append(pcm)
+    rms, peak = _audio_stats(pcm)
+    duration = len(pcm) / (STT_RATE * 2)
+    print(
+        f"Audio for STT appended to queue. Size = {len(stt_audio_queue)} | "
+        f"{duration:.2f}s, RMS={rms}, peak={peak}"
+    )
+    _save_stt_debug_wav(pcm)
 
 
 # |----------------|
@@ -192,6 +271,10 @@ async def stt_listen_and_collect(speech_callback):
     speech_cooldown = 0.3   # seconds for quiet endings
     last_voice_frame_time = time()
 
+    # PTT buffer: raw mic frames captured while V is held.
+    ptt_frames = []
+    ptt_callback_fired = False
+
     while True:
         try:
             # Use asyncio.to_thread, but catch CancelledError explicitly
@@ -209,6 +292,29 @@ async def stt_listen_and_collect(speech_callback):
         # Убедимся, что кадр имеет правильный размер
         if len(data) != FRAME_BYTES * 2:
             print(f"STT listener: invalid frame size {len(data)}, skipping")
+            continue
+
+        # Push-to-talk: record raw audio only while V is held, send on release.
+        # VAD is not required here — PTT already gives explicit speech bounds.
+        if push_to_talk_enabled:
+            if ptt_key_down:
+                ptt_frames.append(data)
+                if speech_callback and not ptt_callback_fired and len(ptt_frames) >= PTT_MIN_FRAMES:
+                    ptt_callback_fired = True
+                    speech_callback(len(ptt_frames))
+                if len(ptt_frames) >= PTT_MAX_FRAMES:
+                    print("[PTT]: Max length reached — sending to STT")
+                    stt_collect_for_transcribing(ptt_frames)
+                    ptt_frames.clear()
+                    ptt_callback_fired = False
+            else:
+                if len(ptt_frames) >= PTT_MIN_FRAMES:
+                    print("Voice frames captured (PTT release)", len(ptt_frames))
+                    stt_collect_for_transcribing(ptt_frames)
+                elif ptt_frames:
+                    print(f"[PTT]: Utterance too short ({len(ptt_frames)} frames), skipped")
+                ptt_frames.clear()
+                ptt_callback_fired = False
             continue
 
         # Обработка VAD
@@ -258,6 +364,14 @@ async def stt_listen_and_collect(speech_callback):
 
 def stt_start_audio_stream():
     global stt_audio_stream
+    try:
+        info = audio.get_default_input_device_info()
+        print(
+            f"[STT]: Input device: {info.get('name')} "
+            f"(index {info.get('index')}, default rate {info.get('defaultSampleRate')})"
+        )
+    except Exception as e:
+        print(f"[STT]: Could not read default input device info: {e}")
     print("Chunk size:", FRAME_BYTES)
     stt_audio_stream = audio.open(
         format=FORMAT,
@@ -281,32 +395,55 @@ def stt_stop_audio_stream():
 
 
 async def stt_transcriber():
-    global stt_last_request_time
+    global stt_last_request_time, stt_flush_requested
     while True:
-        await asyncio.sleep(1)
+        # Poll faster in PTT mode so a released utterance is processed quickly.
+        await asyncio.sleep(0.3 if push_to_talk_enabled else 1)
         if len(stt_audio_queue) > 0:
-            if  ((time() - stt_last_request_time) >= STT_LISTEN_TIME) or (len(stt_audio_queue) > STT_MAX_AUDIO_QUEUE_LEN):
+            if  stt_flush_requested or ((time() - stt_last_request_time) >= STT_LISTEN_TIME) or (len(stt_audio_queue) > STT_MAX_AUDIO_QUEUE_LEN):
+                stt_flush_requested = False
                 print('Send collected audio for transcription')
                 audio_bytes = b''.join(stt_audio_queue)
                 stt_audio_queue.clear()
                 # play_pydub(audio_bytes, STT_RATE)
                 stt_result = _transcribe_yandex_bytes(audio_bytes)
                 print(stt_result)
+                if not stt_result.get("text"):
+                    print(
+                        "[STT]: Пустой результат распознавания. Проверь микрофон "
+                        "(последняя запись сохранена в data/log/last_ptt.wav) — "
+                        "возможно, в запись попала тишина или выбрано не то устройство ввода."
+                    )
                 yield stt_result.get("text")
 
 
-def stt_start(speech_callback = None):
-    global stt_listen_task
+def stt_start(speech_callback = None, push_to_talk: bool = True):
+    global stt_listen_task, ptt_watcher_task
+    global push_to_talk_enabled, ptt_key_down, stt_flush_requested
+    push_to_talk_enabled = push_to_talk
+    ptt_key_down = False
+    stt_flush_requested = False
+    stt_audio_queue.clear()
     stt_start_audio_stream()
     stt_listen_task = asyncio.create_task(stt_listen_and_collect(speech_callback))
+    if push_to_talk:
+        ptt_watcher_task = asyncio.create_task(_ptt_watcher())
 
 
 def stt_stop():
-    global stt_audio_stream, stt_listen_task
+    global stt_audio_stream, stt_listen_task, ptt_watcher_task
+    global push_to_talk_enabled, ptt_key_down, stt_flush_requested
     stt_stop_audio_stream()
     stt_audio_queue.clear()
     if stt_listen_task and not stt_listen_task.done():
         stt_listen_task.cancel()
+    stt_listen_task = None
+    if ptt_watcher_task and not ptt_watcher_task.done():
+        ptt_watcher_task.cancel()
+    ptt_watcher_task = None
+    push_to_talk_enabled = False
+    ptt_key_down = False
+    stt_flush_requested = False
 
 
 atexit.register(audio.terminate)

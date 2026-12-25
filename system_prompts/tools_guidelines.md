@@ -107,6 +107,14 @@ This document describes all built‑in tools available to the MASTERMIND v2 agen
 
 ---
 
+### Image Generation (`yandex_image_generate`)
+
+| Tool | Rating | Notes |
+|------|--------|-------|
+| `yandex_image_generate` | ★★★★★ | Generates an image with **Yandex Alice AI ART** (`aliceai-image-art-3.0/latest` via OpenAI-compatible `/v1/images/generations`) from `prompt` (Russian preferred, up to 1000 chars). Optional `aspect`: `square` (1024×1024, default), `landscape` (1024×768), `portrait` (768×1024). Saves to `data/downloads/yandex_art_<timestamp>.jpg` and shows it in the emotion display window (kept visible ~45 sec while the reply is voiced). Use when you want to show the user a picture/illustration. Uses `YANDEX_ART_API_KEY` or fallback `YANDEXGPT_API_KEY`; folder ID is auto-discovered from the key (or set `YANDEX_ART_FOLDER_ID`). |
+
+---
+
 ### Meta
 
 | Tool | Rating | Notes |

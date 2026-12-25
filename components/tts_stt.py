@@ -39,7 +39,7 @@ async def tts_stt_toggle(force_on_off = None):
         tts_stt_enabled = force_on_off
 
     if tts_stt_enabled:
-        stt_start()
+        stt_start(push_to_talk=True)
         stt_listen_task = asyncio.create_task(input_from_mic())
     else:
         if stt_listen_task:

@@ -39,14 +39,18 @@ VIDEO_WIDTH = 480
 _VARIANT_RE = re.compile(r"[.,]?\s*(вариант|версия)\s*\d+\s*$", re.IGNORECASE)
 
 # Extra synonyms so free-form agent emotions still map to a clip spectrum.
+# Keys must match the spectra present in data/Emotion/ (absent ones are removed).
 _ALIASES = {
     "успех": ["успех", "позер", "позёр", "like a boss", "горд", "надмен", "триумф", "босс", "крут", "самоувер", "высокомер"],
-    "интерес": ["интерес", "восхищ", "восторг", "нежн", "любопыт", "вниман", "умилен"],
-    "нейтрально": ["нейтрал", "скук", "скучн", "безразлич", "спокой", "равнодуш", "апати"],
-    "предвкушение": ["предвкуш", "азарт", "злодей", "замыс", "интриг", "ковар", "мураш", "жутк", "страшн"],
-    "сердитость": ["сердит", "обид", "ворч", "злост", "зл", "гнев", "раздраж", "недовол", "возмущ", "досад"],
-    "смех": ["смех", "смеш", "шутк", "весел", "радост", "игр", "подкол", "ирон", "хохот", "хихик", "улыб", "забав"],
+    "дизлайк": ["дизлайк", "разочаров", "разочар", "уныл", "тоск", "не понрав", "негатив", "фу"],
+    "игра": ["игр", "злая шутка", "издев", "издёв", "насмеш", "подкол", "ирон", "сарказм", "язвит", "тролл", "глумл", "зубоскал"],
+    "интерес": ["интерес", "восхищ", "восторг", "нежн", "любопыт", "вниман", "умилен", "заинтерес"],
+    "находка": ["находк", "жадн", "жадюг", "ценное предложение", "ценн", "выгод", "нажив", "халяв", "добыч", "сокровищ", "прибыл", "барыш"],
+    "нейтрально": ["нейтрал", "скук", "скучн", "безразлич", "спокой", "равнодуш", "апати", "пофиг"],
+    "сердитость": ["сердит", "обид", "ворч", "злост", "зл", "гнев", "ярост", "бешен", "агр"],
+    "смех": ["смех", "смеш", "шутк", "весел", "радост", "хохот", "хихик", "улыб", "забав", "рж"],
     "сюрприз": ["сюрприз", "удивл", "испуг", "шок", "неожид", "изумл", "ошелом"],
+    "недовольство": ["недовол", "раздраж", "возмущ", "досад", "неприят", "ворч", "брюзг", "негодован"],
     "хитрость": ["хитр", "злорад", "замыс", "жуль", "плут", "лукав", "ковар", "обман"],
 }
 
@@ -141,6 +145,7 @@ class _DisplayWindow:
         self._video_after_id = None
         self._video_event: Optional[threading.Event] = None
         self._video_token = 0
+        self._sticky_until = 0.0  # keep a shown image instead of emotion clips until then
 
     def ensure(self) -> None:
         with self._lock:
@@ -153,9 +158,9 @@ class _DisplayWindow:
         self.ensure()
         self._queue.put(("text", text))
 
-    def set_image(self, path: Union[str, Path]) -> None:
+    def set_image(self, path: Union[str, Path], sticky: bool = False, duration: float = 45.0) -> None:
         self.ensure()
-        self._queue.put(("image", str(path)))
+        self._queue.put(("image", str(path), bool(sticky), float(duration)))
 
     def play_emotion(self, emotion: str) -> threading.Event:
         """Start the emotion clip; returns an Event set when playback ends."""
@@ -225,6 +230,11 @@ class _DisplayWindow:
                     img.thumbnail(MAX_SIZE)
                     self._photo = ImageTk.PhotoImage(img)
                     label.config(image=self._photo, text="")
+                    w, h = img.size
+                    try:
+                        win.geometry(f"{max(int(w), 200)}x{max(int(h), 200)}")
+                    except Exception:
+                        pass
                 except Exception as e:
                     logger.error(f"Failed to load image {path}: {e}")
 
@@ -318,12 +328,20 @@ class _DisplayWindow:
                         kind = item[0]
                         if kind == "text":
                             stop_current()
+                            self._sticky_until = 0.0
                             show_text(item[1])
                         elif kind == "image":
                             stop_current()
-                            set_image_widget(item[1])
+                            _, path, sticky, duration = item
+                            self._sticky_until = time.monotonic() + duration if sticky else 0.0
+                            set_image_widget(path)
                         elif kind == "emotion":
                             _, emotion, event = item
+                            if self._sticky_until > time.monotonic():
+                                # Keep a generated/shown image visible while the reply is voiced.
+                                event.set()
+                                continue
+                            self._sticky_until = 0.0
                             stop_current()
                             path = pick_emotion_clip(emotion)
                             if path is None:
@@ -358,9 +376,13 @@ def play_emotion(emotion: str) -> threading.Event:
     return _window.play_emotion(emotion)
 
 
-def show_image(path: Union[str, Path]) -> None:
-    """Display an image in the window."""
-    _window.set_image(path)
+def show_image(path: Union[str, Path], sticky: bool = False, duration: float = 45.0) -> None:
+    """Display an image in the window.
+
+    With ``sticky=True`` the image stays visible for ``duration`` seconds even
+    while TTS reply fragments would normally switch the window to emotion clips.
+    """
+    _window.set_image(path, sticky=sticky, duration=duration)
 
 
 def pick_random_download() -> Optional[Path]:

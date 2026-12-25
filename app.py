@@ -64,21 +64,19 @@ async def worker() -> None:
 
 
 async def get_command():
-    from components.tts_stt import tts_stt_toggle
-    from components.live import live_toggle
+    from components.commands import run_slash_command
 
     while True:
         user_request = await asyncio.to_thread(input, "User command: ")
         parsed = user_request.split(" ", 1)
-        command = parsed[0]
+        command = parsed[0].lower()
         parameters = parsed[1] if len(parsed) > 1 else None
 
         print("Got user command:", command, ", parameters:", parameters)
-        if command == "/v":     # voice
-            _on_off = await tts_stt_toggle()
-            print("[Command]: TTS-STT Dialogue mode switched", "on" if _on_off else "off")
+        if command in ("/h", "/help", "/v", "/l"):
+            print(await run_slash_command(user_request))
 
-        if command == "/p":     # prompt
+        elif command == "/p":     # prompt
             if parameters:
                 from lib.stop_words import is_stop_command
                 if is_stop_command(parameters):
@@ -86,12 +84,8 @@ async def get_command():
                     await handle_stop_command()
                 else:
                     await request_queue.put({"type": "user", "prompt": f"[Command prompt]: {parameters}"})
-
-        if command == "/l":     # live
-            _on_off = await tts_stt_toggle(False)
-            print("[Command]: TTS-STT Dialogue mode switched", "on" if _on_off else "off")
-            _on_off = await live_toggle()
-            print("[Command]: Live mode switched", "on" if _on_off else "off")
+            else:
+                print("Использование: /p <текст>")
 
 
 # --------- APP ENTRY POINT -----------
@@ -121,11 +115,13 @@ async def start_app():
     # Open the chat window (input field + scrolling history)
     from lib.chat_window import init_chat_window
     from components.stop_control import handle_stop_command
+    from components.commands import process_chat_command
     loop = asyncio.get_running_loop()
     init_chat_window(
         request_queue,
         loop,
         stop_handler=lambda: loop.create_task(handle_stop_command()),
+        command_handler=lambda text: loop.create_task(process_chat_command(text)),
     )
 
 
